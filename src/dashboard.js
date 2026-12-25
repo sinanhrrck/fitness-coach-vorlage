@@ -1,23 +1,14 @@
 // Das Dashboard: eine einzelne Seite, die alles aus der Datenbank zusammenführt.
 // Sie wird auf dem Server fertig gebaut (inklusive der Diagramme als SVG).
 
-import { getJSON, getProfile, goalChange } from "./db.js";
+import { getJSON, getProfile, goalChange, withReadBatch } from "./db.js";
 import { todayTotals, blockInfo, MEASURES } from "./coach.js";
 import { berlinNow, addDays, mondayOf } from "./time.js";
+import { keyMatches } from "./access.js";
+import { habitStatus, refreshAutoHabits, openReminders, setHabitLog } from "./habits.js";
+import { ouraConnected, STRESS_DE } from "./oura.js";
 
-// ---------- Zugang ----------
-// Der Link enthält einen Schlüssel, der aus dem SETUP_CODE abgeleitet wird.
-// Wer den Link nicht kennt, sieht nichts. Der SETUP_CODE selbst steht nie im Link.
-export async function dashboardKey(env) {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", enc.encode(String(env.SETUP_CODE || "").trim()), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("HMAC", key, enc.encode("fitness-coach-dashboard-v1"));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 40);
-}
-
-export async function dashboardUrl(env, origin) {
-  return `${origin}/dashboard?k=${await dashboardKey(env)}`;
-}
+export { dashboardKey, dashboardUrl } from "./access.js";
 
 // ---------- Helfer ----------
 const esc = (v) =>
@@ -212,6 +203,24 @@ export function sleepChart(nights) {
 </details>`;
 }
 
+// ---------- Diagramm: Schritte der letzten 14 Tage (nur mit Wearable) ----------
+export function stepsChart(days, target) {
+  if (days.every((d) => !d.steps)) return "";
+  const chart = barChart({
+    items: days.map((d) => ({ day: d.day, value: d.steps || 0, tip: `${shortDay(d.day)} · ${d.steps ? `${int(d.steps)} Schritte` : "keine Daten"}` })),
+    ref: target ? { value: target, lines: ["Ziel", int(target)] } : null,
+    minTop: 6000,
+    tickLabel: (v) => int(v),
+    aria: `Schritte pro Tag in den letzten 14 Tagen${target ? `, Ziel ${int(target)}` : ""}`,
+  });
+  return `${chart}
+<details class="table"><summary>Als Tabelle</summary>
+  <table><thead><tr><th>Tag</th><th>Schritte</th><th>Erholung</th></tr></thead><tbody>
+  ${[...days].reverse().map((d) => `<tr><td>${shortDay(d.day)}</td><td>${d.steps ? int(d.steps) : "–"}</td><td>${d.readiness ?? "–"}</td></tr>`).join("")}
+  </tbody></table>
+</details>`;
+}
+
 // ---------- Kraftverlauf: kleine Linie pro Übung ----------
 export function strengthRows(series) {
   if (series.length === 0) return `<p class="empty">Sobald eine Übung zweimal mit Gewicht eingetragen ist, siehst du hier, wie deine Kraft steigt.</p>`;
@@ -266,6 +275,12 @@ function exercisesText(json) {
 // ---------- Daten sammeln ----------
 export async function loadDashboardData(db, date = new Date()) {
   const now = berlinNow(date);
+  await refreshAutoHabits(db, now.day, await getProfile(db));
+  // Alle Abfragen der Seite gehen in einem einzigen Aufruf an die Datenbank.
+  return withReadBatch(db, (d) => readDashboardData(d, now));
+}
+
+async function readDashboardData(db, now) {
   const profile = await getProfile(db);
   const totals = await todayTotals(db, now.day);
 
@@ -339,16 +354,46 @@ export async function loadDashboardData(db, date = new Date()) {
   const ifThen = await getJSON(db, "if_then", []);
   const block = await blockInfo(db, now);
 
+  // Gewohnheiten, Erinnerungen, Wearable
+  const habits = await habitStatus(db, now.day, monday);
+  const reminders = await openReminders(db, now.day);
+  const { results: wearRows } = await db
+    .prepare("SELECT day, sleep_score, readiness, hrv, resting_hr, steps, stress FROM wearable_days WHERE day >= ? AND day <= ? ORDER BY day")
+    .bind(from, now.day)
+    .all();
+  const wearByDay = Object.fromEntries(wearRows.map((w) => [w.day, w]));
+  const wearDays = [];
+  for (let i = 0; i < 14; i++) {
+    const day = addDays(from, i);
+    wearDays.push({ day, steps: wearByDay[day]?.steps ?? null, readiness: wearByDay[day]?.readiness ?? null });
+  }
+  const wearToday = wearByDay[now.day] ?? null;
+  const connected = await ouraConnected(db);
+
   const { results: recipes } = await db.prepare("SELECT title, kcal, protein_g, ingredients, steps FROM recipes ORDER BY id DESC LIMIT 30").all();
   const planTraining = await getJSON(db, "plan_training", null);
   const planNutrition = await getJSON(db, "plan_nutrition", null);
 
-  return { now, profile, totals, mealsToday, weights, days, workouts, weeks, recipes, planTraining, planNutrition, nights, lastNight, strength, bodyChecks, mood, ifThen, block };
+  return { now, profile, totals, mealsToday, weights, days, workouts, weeks, recipes, planTraining, planNutrition, nights, lastNight, strength, bodyChecks, mood, ifThen, block, habits, reminders, wearDays, wearToday, connected };
 }
 
 // ---------- Seite bauen ----------
-export function renderDashboard(d) {
+const WEEKDAY_LETTERS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
+const weekdayOf = (day) => WEEKDAY_LETTERS[(new Date(`${day}T12:00:00Z`).getUTCDay() + 6) % 7];
+
+// Ein Haken zum Antippen. Automatische Gewohnheiten zeigen nur ihren Stand.
+function habitCheck(h, today) {
+  const label = `${h.name}: ${h.doneToday ? "erledigt" : "offen"}`;
+  if (h.auto) return `<span class="check auto${h.doneToday ? " on" : ""}" role="img" aria-label="${esc(label)} (automatisch)">${h.doneToday ? "✓" : ""}</span>`;
+  return `<button type="button" class="check${h.doneToday ? " on" : ""}" data-habit="${h.id}" data-day="${today}" aria-pressed="${h.doneToday}" aria-label="${esc(label)}">✓</button>`;
+}
+
+export function renderDashboard(d, key = "") {
   const { now, profile, totals, mealsToday, weights, days, workouts, weeks, recipes, planTraining, planNutrition, nights, lastNight, strength, bodyChecks, mood, ifThen, block } = d;
+  const habits = d.habits ?? [];
+  const reminders = d.reminders ?? [];
+  const wearDays = d.wearDays ?? [];
+  const wearToday = d.wearToday ?? null;
   const planned = profile.training_days.length || 3;
   const latest = weights[weights.length - 1];
   const start = profile.start_weight_kg ?? weights[0]?.kg ?? null;
@@ -376,6 +421,44 @@ export function renderDashboard(d) {
     ? `<div class="row"><span class="what">Protein</span>${bar((totals.protein / profile.protein_target_g) * 100, `Protein: ${int(totals.protein)} von ${int(profile.protein_target_g)} Gramm`)}<span class="num">${int(totals.protein)} von ${int(profile.protein_target_g)} g</span></div>`
     : `<div class="row"><span class="what">Protein</span><span class="num">${int(totals.protein)} g</span></div>`;
 
+  const sleepRow = `<div class="row text"><span class="what">Schlaf</span><span class="num">${
+    lastNight ? `${esc(hoursText(lastNight.hours))}${lastNight.quality ? `, ${QUALITY[lastNight.quality]}` : ""}` : "letzte Nacht noch nicht eingetragen"
+  }</span></div>`;
+
+  // Werte vom Wearable für heute
+  const wearBits = wearToday
+    ? [
+        wearToday.readiness !== null && wearToday.readiness !== undefined ? `${int(wearToday.readiness)} von 100` : "",
+        wearToday.hrv ? `HRV ${int(wearToday.hrv)} ms` : "",
+        wearToday.resting_hr ? `Ruhepuls ${int(wearToday.resting_hr)}` : "",
+      ].filter(Boolean)
+    : [];
+  const wearRow = wearBits.length ? `<div class="row text"><span class="what">Erholung</span><span class="num">${esc(wearBits.join(", "))}</span></div>` : "";
+  const stepsRow = wearToday?.steps ? `<div class="row text"><span class="what">Schritte</span><span class="num">${int(wearToday.steps)}${wearToday.stress ? `, Tag bisher ${esc(STRESS_DE[wearToday.stress] ?? wearToday.stress)}` : ""}</span></div>` : "";
+
+  // Gewohnheiten
+  const doneCount = habits.filter((h) => h.doneToday).length;
+  const habitsToday = habits.length
+    ? `<ul class="rows habits">${habits
+        .map((h) => `<li data-h="${h.id}">${habitCheck(h, now.day)}<span class="what">${esc(h.name)}</span><span class="num h-streak">${h.streak > 1 ? `${h.streak} Tage in Folge` : ""}</span></li>`)
+        .join("")}</ul>`
+    : `<p class="empty">Noch keine Gewohnheiten. Schreib dem Coach, was du dir angewöhnen willst, zum Beispiel „Ich will jeden Tag 10 Minuten lesen“.</p>`;
+
+  const habitCards = habits.length
+    ? habits
+        .map(
+          (h) => `<article class="habit" data-h="${h.id}">
+        <div class="habit-top">${habitCheck(h, now.day)}<div class="habit-name"><strong>${esc(h.name)}</strong><span>${esc(h.areaLabel)}${h.auto ? ", automatisch aus deinen Daten" : ""}</span></div></div>
+        <div class="dots" role="img" aria-label="Letzte 7 Tage: an ${h.done7} Tagen erledigt">${h.last7.map((x) => `<span class="dot7${x.done ? " on" : ""}${x.day === now.day ? " now" : ""}"><i></i><b>${weekdayOf(x.day)}</b></span>`).join("")}</div>
+        <div class="habit-meta"><span class="h-week">${h.week} von ${h.per_week} diese Woche</span><span class="h-streak2">${h.streak > 0 ? `Serie: ${h.streak} ${h.streak === 1 ? "Tag" : "Tage"}` : "Serie: startet mit dem nächsten Haken"}</span></div>
+      </article>`
+        )
+        .join("")
+    : `<p class="empty">Noch keine Gewohnheiten. Dein Coach legt sie mit dir an: Schreib ihm, was du dir angewöhnen willst. Kleine, konkrete Schritte halten am besten.</p>`;
+
+  const dueReminders = reminders.filter((r) => r.due);
+  const reminderRows = (list) => `<ul class="rows">${list.map((r) => `<li><span class="when">${shortDay(r.day)}</span><span class="what">${esc(r.text)}</span>${r.due ? `<span class="num">fällig</span>` : ""}</li>`).join("")}</ul>`;
+
   const goal =
     gained !== null
       ? `<div class="goal-top"><h2>${goalTitle}</h2><span class="goal-num">${esc(signedKg(gained))} kg</span></div>
@@ -383,21 +466,16 @@ export function renderDashboard(d) {
          <p class="sub">Aktuell ${esc(kg(latest.kg))} kg. Start ${esc(kg(start))} kg${change ? `, Ziel ${esc(kg(start + change))} kg` : change === 0 ? ", Ziel: halten" : ""}.</p>`
       : `<h2>${goalTitle}</h2><p class="empty">Sobald dein erstes Gewicht eingetragen ist, steht hier dein Fortschritt.</p>`;
 
-  const sleepRow = `<div class="row text"><span class="what">Schlaf</span><span class="num">${
-    lastNight ? `${esc(hoursText(lastNight.hours))}${lastNight.quality ? `, ${QUALITY[lastNight.quality]}` : ""}` : "letzte Nacht noch nicht eingetragen"
-  }</span></div>`;
-
-  // Körper-Check: neuester Wert je Maß und Veränderung seit dem ersten Check
   const withMeasures = bodyChecks.filter((c) => Object.keys(c.m).length > 0);
   const bodyList = withMeasures.length
     ? `<ul class="rows">${Object.keys(MEASURES)
-        .map((key) => {
-          const having = withMeasures.filter((c) => typeof c.m[key] === "number");
+        .map((k) => {
+          const having = withMeasures.filter((c) => typeof c.m[k] === "number");
           if (having.length === 0) return "";
           const first = having[0], last = having[having.length - 1];
-          const diff = last.m[key] - first.m[key];
-          const change = having.length < 2 ? `erster Wert vom ${shortDay(last.day)}` : diff === 0 ? `unverändert seit ${shortDay(first.day)}` : `${diff > 0 ? "+" : "−"}${cm(Math.abs(diff))} seit ${shortDay(first.day)}`;
-          return `<li><span class="what">${MEASURES[key]}</span><span class="num"><strong>${esc(cm(last.m[key]))}</strong><br>${esc(change)}</span></li>`;
+          const diff = last.m[k] - first.m[k];
+          const changeText = having.length < 2 ? `erster Wert vom ${shortDay(last.day)}` : diff === 0 ? `unverändert seit ${shortDay(first.day)}` : `${diff > 0 ? "+" : "−"}${cm(Math.abs(diff))} seit ${shortDay(first.day)}`;
+          return `<li><span class="what">${MEASURES[k]}</span><span class="num"><strong>${esc(cm(last.m[k]))}</strong><br>${esc(changeText)}</span></li>`;
         })
         .join("")}</ul>
        <details class="table"><summary>Alle Checks als Tabelle</summary>
@@ -435,7 +513,7 @@ export function renderDashboard(d) {
             `<details><summary><span class="what">${esc(w.title)}</span><span class="num">${shortDay(w.day)}</span></summary><ul class="plain">${exercisesText(w.exercises).map((e) => `<li>${esc(e)}</li>`).join("")}${w.notes ? `<li class="muted">${esc(w.notes)}</li>` : ""}</ul></details>`
         )
         .join("")
-    : `<p class="empty">Noch kein Training eingetragen. Schick dem Coach nach dem Gym deine Übungen.</p>`;
+    : `<p class="empty">Noch kein Training eingetragen. Schick dem Coach nach dem Training deine Übungen.</p>`;
 
   const recipeList = recipes.length
     ? recipes
@@ -449,6 +527,10 @@ export function renderDashboard(d) {
   const plan = (title, text) =>
     `<details><summary><span class="what">${title}</span></summary>${text ? `<div class="pre">${esc(text)}</div>` : `<p class="empty">Noch nicht erstellt. Schreib dem Coach, dann arbeitet ihr ihn aus.</p>`}</details>`;
 
+  const stepsHabit = habits.find((h) => h.auto === "schritte");
+  const steps = stepsChart(wearDays, stepsHabit ? stepsHabit.auto_target ?? 8000 : null);
+  const k = encodeURIComponent(key);
+
   return `<!doctype html>
 <html lang="de">
 <head>
@@ -457,7 +539,14 @@ export function renderDashboard(d) {
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#000000">
-<title>Fitness-Coach Dashboard</title>
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Coach">
+<link rel="manifest" href="/app.webmanifest?k=${k}">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<title>Coach</title>
 <script src="https://telegram.org/js/telegram-web-app.js" async></script>
 <style>
 :root {
@@ -468,16 +557,21 @@ export function renderDashboard(d) {
   --series-soft: color-mix(in srgb, var(--series) 48%, var(--surface));
   --track: color-mix(in srgb, var(--series) 22%, var(--surface));
   --num: ui-rounded, "SF Pro Rounded", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --nav: 58px;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--plane); color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-text-size-adjust: 100%; }
-main { max-width: 560px; margin: 0 auto; padding: 14px 16px calc(32px + env(safe-area-inset-bottom)); }
-header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
-header h1 { font: 700 22px/1.2 var(--num); margin: 0; }
-header span { color: var(--ink2); font-size: 13px; white-space: nowrap; }
+html { background: var(--plane); }
+body { margin: 0; background: var(--plane); color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; }
+main { max-width: 560px; margin: 0 auto; padding: calc(14px + env(safe-area-inset-top)) 16px calc(var(--nav) + 36px + env(safe-area-inset-bottom)); }
+header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+header h1 { font: 700 24px/1.2 var(--num); margin: 0; overflow-wrap: anywhere; }
+.head-left { min-width: 0; }
+.head-date { color: var(--ink2); font-size: 13px; }
+.reload { appearance: none; flex: none; border: 1px solid var(--grid); background: none; color: var(--ink); font: 600 13px system-ui, sans-serif; padding: 8px 13px; border-radius: 99px; cursor: pointer; }
+.reload:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 h2 { font: 600 15px/1.3 var(--num); color: var(--ink); margin: 0 0 12px; }
+.tab[hidden] { display: none; }
 
-/* Der Tag: die eine große Zahl, darunter zwei ruhige Zeilen */
 .today { padding: 10px 0 4px; }
 .gauge { display: block; width: 100%; max-width: 380px; margin: 0 auto; height: auto; }
 .gauge path { fill: none; stroke-width: 16; stroke-linecap: round; }
@@ -491,29 +585,43 @@ h2 { font: 600 15px/1.3 var(--num); color: var(--ink); margin: 0 0 12px; }
 .row .meter { margin: 0; }
 .row.text { grid-template-columns: 7.2em 1fr; }
 .row.text .num { text-align: right; white-space: normal; }
-.pips.five i { width: 14px; }
-.spark { width: 96px; height: 28px; flex: none; }
-.spark polyline { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
-.spark circle { fill: var(--series); stroke: var(--plane); stroke-width: 2; }
-.strength li { align-items: center; }
-.rows .num { text-align: right; line-height: 1.35; }
-.rows .num strong { color: var(--ink); font: 700 15px var(--num); }
-.blockline { margin: 0 0 6px; }
 
 .meter { height: 8px; border-radius: 99px; background: var(--track); overflow: hidden; }
 .meter span { display: block; height: 100%; background: var(--series); border-radius: 99px; }
 .pips { display: flex; gap: 5px; }
 .pips i { width: 22px; height: 8px; border-radius: 99px; background: var(--track); }
 .pips i.on { background: var(--series); }
+.pips.five i { width: 14px; }
 
 .panel { background: var(--surface); border-radius: 20px; padding: 18px 16px 16px; margin-top: 14px; }
 .goal-top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 12px; }
 .goal-top h2 { margin: 0; }
 .goal-num { font: 700 28px/1 var(--num); }
 .sub { color: var(--ink2); font-size: 13px; margin: 10px 0 0; }
-
 .list { margin-top: 30px; }
 .list h2 { font-size: 17px; font-weight: 700; margin-bottom: 6px; }
+.count { color: var(--ink2); font-weight: 500; font-size: 14px; }
+
+/* Haken zum Antippen */
+.check { appearance: none; flex: none; width: 34px; height: 34px; border-radius: 50%; border: 2px solid var(--axis); background: none; color: transparent; font: 700 17px/1 system-ui, sans-serif; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }
+.check.on { background: var(--series); border-color: var(--series); color: #000; }
+.check.auto { cursor: default; border-style: dashed; }
+.check.auto.on { border-style: solid; }
+.check:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.check.busy { opacity: .5; }
+.rows.habits li { align-items: center; }
+.habit { background: var(--surface); border-radius: 20px; padding: 16px; margin-top: 12px; }
+.habit-top { display: flex; align-items: center; gap: 14px; }
+.habit-name { min-width: 0; display: flex; flex-direction: column; }
+.habit-name strong { font: 600 16px/1.3 var(--num); overflow-wrap: anywhere; }
+.habit-name span { color: var(--ink2); font-size: 13px; }
+.dots { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin-top: 16px; }
+.dot7 { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.dot7 i { width: 100%; height: 10px; border-radius: 99px; background: var(--track); }
+.dot7.on i { background: var(--series); }
+.dot7 b { font-weight: 500; font-size: 11px; color: var(--ink2); }
+.dot7.now b { color: var(--ink); font-weight: 700; }
+.habit-meta { display: flex; justify-content: space-between; gap: 12px; margin-top: 12px; color: var(--ink2); font-size: 13px; }
 
 .chartwrap { position: relative; }
 .chart { display: block; width: 100%; height: auto; overflow: visible; }
@@ -532,6 +640,11 @@ h2 { font: 600 15px/1.3 var(--num); color: var(--ink); margin: 0 0 12px; }
 #tip { position: absolute; pointer-events: none; background: var(--ink); color: #000; font-size: 12px; font-weight: 600; padding: 5px 9px; border-radius: 8px; white-space: nowrap; transform: translate(-50%, -100%); opacity: 0; transition: opacity .12s; z-index: 5; }
 .note { color: var(--ink2); font-size: 12px; margin: 8px 0 0; }
 .empty { color: var(--ink2); font-size: 14px; margin: 2px 0; }
+.spark { width: 96px; height: 28px; flex: none; }
+.spark polyline { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.spark circle { fill: var(--series); stroke: var(--plane); stroke-width: 2; }
+.strength li { align-items: center; }
+.blockline { margin: 0 0 6px; }
 
 details { border-top: 1px solid var(--grid); }
 details.table { border-top: 0; margin-top: 8px; }
@@ -545,6 +658,8 @@ details.table summary { color: var(--ink2); font-size: 12px; padding: 4px 0; jus
 .num { color: var(--ink2); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .rows { list-style: none; margin: 0; padding: 0; }
 .rows li { display: flex; gap: 12px; align-items: baseline; padding: 12px 0; border-top: 1px solid var(--grid); font-size: 15px; }
+.rows .num { text-align: right; line-height: 1.35; }
+.rows .num strong { color: var(--ink); font: 700 15px var(--num); }
 .when { color: var(--ink2); font-size: 13px; font-variant-numeric: tabular-nums; }
 .weeks li { align-items: center; }
 .plain { margin: 0 0 14px; padding-left: 18px; font-size: 14px; color: var(--ink2); }
@@ -555,92 +670,88 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-nu
 th, td { text-align: left; padding: 6px 0; border-top: 1px solid var(--grid); }
 th { color: var(--ink2); font-weight: 600; border-top: 0; }
 footer { color: var(--ink2); font-size: 12px; margin-top: 30px; }
+
+/* Leiste unten */
+nav { position: fixed; left: 0; right: 0; bottom: 0; background: color-mix(in srgb, var(--plane) 92%, transparent); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); border-top: 1px solid var(--grid); padding-bottom: env(safe-area-inset-bottom); z-index: 10; }
+nav div { max-width: 560px; margin: 0 auto; display: grid; grid-template-columns: repeat(4, 1fr); height: var(--nav); }
+nav button { appearance: none; background: none; border: 0; color: var(--ink2); font: 600 12.5px system-ui, -apple-system, "Segoe UI", sans-serif; cursor: pointer; position: relative; padding: 0 2px; }
+nav button[aria-current="page"] { color: var(--ink); }
+nav button[aria-current="page"]::before { content: ""; position: absolute; top: 0; left: 30%; right: 30%; height: 3px; border-radius: 0 0 3px 3px; background: var(--series); }
+nav button:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; border-radius: 8px; }
 @media (prefers-reduced-motion: reduce) { #tip { transition: none; } }
 </style>
 </head>
 <body>
 <main>
-  <header><h1>Heute</h1><span>${esc(now.weekdayName)}, ${shortDay(now.day)}, ${esc(now.time)} Uhr</span></header>
+  <header><div class="head-left"><h1 id="title">Heute</h1><div class="head-date">${esc(now.weekdayName)}, ${shortDay(now.day)}</div></div><button type="button" class="reload" id="reload">Aktualisieren</button></header>
 
-  <section class="today" aria-label="Der heutige Tag">
-    ${arcGauge(totals.kcal, profile.kcal_target)}
-    <p class="dayline">${esc(dayLine)}</p>
-    ${proteinRow}
-    <div class="row"><span class="what">Training</span>${pips(thisWeek.done)}<span class="num">${thisWeek.done} von ${planned} diese Woche</span></div>
-    ${sleepRow}
-  </section>
+  <div class="tab" id="tab-heute" data-title="Heute">
+    <section class="today" aria-label="Der heutige Tag">
+      ${arcGauge(totals.kcal, profile.kcal_target)}
+      <p class="dayline">${esc(dayLine)}</p>
+      ${proteinRow}
+      <div class="row"><span class="what">Training</span>${pips(thisWeek.done)}<span class="num">${thisWeek.done} von ${planned} diese Woche</span></div>
+      ${sleepRow}
+      ${wearRow}
+      ${stepsRow}
+    </section>
 
-  <section class="panel">
-    ${goal}
-  </section>
+    <section class="list">
+      <h2>Gewohnheiten heute${habits.length ? ` <span class="count" id="habit-count">${doneCount} von ${habits.length}</span>` : ""}</h2>
+      ${habitsToday}
+    </section>
 
-  <section class="panel">
-    <h2>Gewichtsverlauf</h2>
-    <div class="chartwrap">${weightChart(weights, profile, now.day)}</div>
-  </section>
+    ${dueReminders.length ? `<section class="list"><h2>Fällige Erinnerungen</h2>${reminderRows(dueReminders)}</section>` : ""}
 
-  <section class="panel">
-    <h2>Kalorien pro Tag, letzte 14 Tage</h2>
-    <div class="chartwrap">${kcalChart(days, profile.kcal_target, now.day)}</div>
-  </section>
+    <section class="list">
+      <h2>Heute gegessen</h2>
+      ${mealsList}
+    </section>
+  </div>
 
-  <section class="panel">
-    <h2>Schlaf in Stunden, letzte 14 Nächte</h2>
-    <div class="chartwrap">${sleepChart(nights)}</div>
-  </section>
+  <div class="tab" id="tab-gewohnheiten" data-title="Gewohnheiten" hidden>
+    ${habitCards}
+    <p class="note">Neue Gewohnheiten legst du im Chat mit deinem Coach an. Abhaken geht hier oder im Chat.</p>
+  </div>
 
-  <section class="list">
-    <h2>Heute gegessen</h2>
-    ${mealsList}
-  </section>
+  <div class="tab" id="tab-verlauf" data-title="Verlauf" hidden>
+    <section class="panel">${goal}</section>
+    <section class="panel"><h2>Gewichtsverlauf</h2><div class="chartwrap">${weightChart(weights, profile, now.day)}</div></section>
+    <section class="panel"><h2>Kalorien pro Tag, letzte 14 Tage</h2><div class="chartwrap">${kcalChart(days, profile.kcal_target, now.day)}</div></section>
+    <section class="panel"><h2>Schlaf in Stunden, letzte 14 Nächte</h2><div class="chartwrap">${sleepChart(nights)}</div></section>
+    ${steps ? `<section class="panel"><h2>Schritte pro Tag, letzte 14 Tage</h2><div class="chartwrap">${steps}</div></section>` : ""}
+    <section class="list"><h2>Trainingswochen</h2>${weeksList}</section>
+    <section class="list"><h2>Kraftwerte</h2>${strengthRows(strength)}</section>
+    <section class="list"><h2>Letzte Einheiten</h2>${workoutList}</section>
+    <section class="list"><h2>Körper-Check</h2>${bodyList}</section>
+    <section class="list"><h2>Befinden${mood ? `, Woche ab ${shortDay(mood.week)}` : ""}</h2>${moodList}</section>
+  </div>
 
-  <section class="list">
-    <h2>Trainingswochen</h2>
-    ${weeksList}
-  </section>
+  <div class="tab" id="tab-plaene" data-title="Pläne" hidden>
+    <section class="list" style="margin-top:14px">
+      <h2>Deine Pläne</h2>
+      ${blockLine}
+      ${plan("Trainingsplan", planTraining)}
+      ${plan("Ernährungsplan", planNutrition)}
+    </section>
+    <section class="list"><h2>Deine Wenn-dann-Pläne</h2>${ifThenList}</section>
+    <section class="list"><h2>Erinnerungen</h2>${reminders.length ? reminderRows(reminders) : `<p class="empty">Keine offenen Erinnerungen. Sag dem Coach, woran er dich erinnern soll, zum Beispiel an den nächsten Zahnarzt-Termin.</p>`}</section>
+    <section class="list"><h2>Rezepte</h2>${recipeList}</section>
+  </div>
 
-  <section class="list">
-    <h2>Kraftwerte</h2>
-    ${strengthRows(strength)}
-  </section>
-
-  <section class="list">
-    <h2>Letzte Einheiten</h2>
-    ${workoutList}
-  </section>
-
-  <section class="list">
-    <h2>Körper-Check</h2>
-    ${bodyList}
-  </section>
-
-  <section class="list">
-    <h2>Befinden${mood ? `, Woche ab ${shortDay(mood.week)}` : ""}</h2>
-    ${moodList}
-  </section>
-
-  <section class="list">
-    <h2>Deine Wenn-dann-Pläne</h2>
-    ${ifThenList}
-  </section>
-
-  <section class="list">
-    <h2>Rezepte</h2>
-    ${recipeList}
-  </section>
-
-  <section class="list">
-    <h2>Deine Pläne</h2>
-    ${blockLine}
-    ${plan("Trainingsplan", planTraining)}
-    ${plan("Ernährungsplan", planNutrition)}
-  </section>
-
-  <footer>Stand ${shortDay(now.day)} ${esc(now.time)} Uhr. Zum Aktualisieren neu laden.</footer>
+  <footer>Stand ${shortDay(now.day)} ${esc(now.time)} Uhr. Alles hier trägt dein Coach für dich ein.</footer>
 </main>
+
+<nav aria-label="Bereiche"><div>
+  <button type="button" data-tab="heute" aria-current="page">Heute</button>
+  <button type="button" data-tab="gewohnheiten">Gewohnheiten</button>
+  <button type="button" data-tab="verlauf">Verlauf</button>
+  <button type="button" data-tab="plaene">Pläne</button>
+</div></nav>
 <div id="tip" role="status"></div>
 <script>
 (function () {
+  var KEY = ${JSON.stringify(key)};
   try {
     if (window.Telegram && Telegram.WebApp) {
       Telegram.WebApp.ready();
@@ -649,8 +760,63 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 30px; }
       if (Telegram.WebApp.setBackgroundColor) Telegram.WebApp.setBackgroundColor("#000000");
     }
   } catch (e) {}
+
+  // Bereiche wechseln
+  var tabs = ["heute", "gewohnheiten", "verlauf", "plaene"];
+  function show(name) {
+    if (tabs.indexOf(name) < 0) name = "heute";
+    tabs.forEach(function (t) {
+      var el = document.getElementById("tab-" + t);
+      el.hidden = t !== name;
+      if (t === name) document.getElementById("title").textContent = el.getAttribute("data-title");
+    });
+    document.querySelectorAll("nav button").forEach(function (b) {
+      if (b.getAttribute("data-tab") === name) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+    });
+    try { history.replaceState(null, "", location.pathname + location.search + "#" + name); } catch (e) {}
+    window.scrollTo(0, 0);
+  }
+  document.querySelectorAll("nav button").forEach(function (b) {
+    b.addEventListener("click", function () { show(b.getAttribute("data-tab")); });
+  });
+  show((location.hash || "").replace("#", ""));
+  document.getElementById("reload").addEventListener("click", function () { location.reload(); });
+
+  // Gewohnheit abhaken
+  function setChecks(id, done) {
+    document.querySelectorAll('[data-h="' + id + '"] button.check').forEach(function (b) {
+      b.classList.toggle("on", done);
+      b.setAttribute("aria-pressed", done ? "true" : "false");
+    });
+    document.querySelectorAll('[data-h="' + id + '"] .dot7.now').forEach(function (d) { d.classList.toggle("on", done); });
+  }
+  document.querySelectorAll("button.check").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var id = btn.getAttribute("data-habit");
+      var done = btn.getAttribute("aria-pressed") !== "true";
+      setChecks(id, done);
+      btn.classList.add("busy");
+      fetch("/api/habit?k=" + encodeURIComponent(KEY), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: Number(id), day: btn.getAttribute("data-day"), done: done })
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        btn.classList.remove("busy");
+        if (!res || !res.ok) { setChecks(id, !done); return; }
+        var h = res.habit;
+        if (!h) return;
+        document.querySelectorAll('[data-h="' + id + '"] .h-week').forEach(function (el) { el.textContent = h.week + " von " + h.per_week + " diese Woche"; });
+        document.querySelectorAll('[data-h="' + id + '"] .h-streak2').forEach(function (el) { el.textContent = h.streak > 0 ? "Serie: " + h.streak + (h.streak === 1 ? " Tag" : " Tage") : "Serie: startet mit dem nächsten Haken"; });
+        document.querySelectorAll('[data-h="' + id + '"] .h-streak').forEach(function (el) { el.textContent = h.streak > 1 ? h.streak + " Tage in Folge" : ""; });
+        var count = document.getElementById("habit-count");
+        if (count) count.textContent = res.doneToday + " von " + res.total;
+      }).catch(function () { btn.classList.remove("busy"); setChecks(id, !done); });
+    });
+  });
+
+  // Hinweise an den Diagrammen
   var tip = document.getElementById("tip");
-  function show(el) {
+  function showTip(el) {
     var r = el.getBoundingClientRect();
     tip.textContent = el.getAttribute("data-tip");
     var x = r.left + r.width / 2 + window.scrollX;
@@ -660,32 +826,68 @@ footer { color: var(--ink2); font-size: 12px; margin-top: 30px; }
     tip.style.top = (r.top + window.scrollY - 6) + "px";
     tip.style.opacity = 1;
   }
-  function hide() { tip.style.opacity = 0; }
+  function hideTip() { tip.style.opacity = 0; }
   document.querySelectorAll("[data-tip]").forEach(function (el) {
-    el.addEventListener("pointerenter", function () { show(el); });
-    el.addEventListener("focus", function () { show(el); });
-    el.addEventListener("click", function (e) { e.stopPropagation(); show(el); });
-    el.addEventListener("pointerleave", hide);
-    el.addEventListener("blur", hide);
+    el.addEventListener("pointerenter", function () { showTip(el); });
+    el.addEventListener("focus", function () { showTip(el); });
+    el.addEventListener("click", function (e) { e.stopPropagation(); showTip(el); });
+    el.addEventListener("pointerleave", hideTip);
+    el.addEventListener("blur", hideTip);
   });
-  document.addEventListener("click", hide);
+  document.addEventListener("click", hideTip);
 })();
 </script>
 </body>
 </html>`;
 }
 
+// ---------- App-Kennung für den Home-Bildschirm ----------
+export function manifestResponse(key) {
+  const k = encodeURIComponent(key);
+  const manifest = {
+    name: "Coach",
+    short_name: "Coach",
+    description: "Dein persönlicher Coach: Tagesstand, Gewohnheiten, Verlauf und Pläne.",
+    lang: "de",
+    start_url: `/app?k=${k}`,
+    scope: "/",
+    display: "standalone",
+    orientation: "portrait",
+    background_color: "#000000",
+    theme_color: "#000000",
+    icons: [
+      { src: "/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any maskable" },
+      { src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any maskable" },
+    ],
+  };
+  return new Response(JSON.stringify(manifest), { headers: { "content-type": "application/manifest+json; charset=utf-8", "cache-control": "no-store" } });
+}
+
+// ---------- Abhaken aus der App ----------
+export async function habitApi(env, request, url) {
+  const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+  if (!(await keyMatches(env, url.searchParams.get("k") || ""))) return json({ ok: false, error: "Kein Zugriff." }, 403);
+  const body = await request.json().catch(() => null);
+  const now = berlinNow();
+  const day = typeof body?.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.day) ? body.day : now.day;
+  // Abhaken geht nur für heute und die letzten zwei Tage, nicht für die Zukunft.
+  if (day > now.day || day < addDays(now.day, -2)) return json({ ok: false, error: "Dieser Tag kann nicht mehr geändert werden." }, 400);
+  const result = await setHabitLog(env.DB, body?.id, day, Boolean(body?.done));
+  if (!result.ok) return json(result, 400);
+  const all = await habitStatus(env.DB, now.day, mondayOf(now.day, now.weekday));
+  const habit = all.find((h) => h.id === Number(body.id)) ?? null;
+  return json({ ok: true, habit: habit && { id: habit.id, doneToday: habit.doneToday, week: habit.week, per_week: habit.per_week, streak: habit.streak }, doneToday: all.filter((h) => h.doneToday).length, total: all.length });
+}
+
 export async function dashboardResponse(env, url) {
-  const given = url.searchParams.get("k") || "";
-  const expected = await dashboardKey(env);
-  if (!env.SETUP_CODE || given.length !== expected.length || given !== expected) {
+  if (!(await keyMatches(env, url.searchParams.get("k") || ""))) {
     return new Response("Kein Zugriff. Öffne das Dashboard über den Button im Telegram-Chat.", {
       status: 403,
       headers: { "content-type": "text/plain; charset=utf-8" },
     });
   }
   const data = await loadDashboardData(env.DB);
-  return new Response(renderDashboard(data), {
+  return new Response(renderDashboard(data, url.searchParams.get("k") || ""), {
     headers: {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",

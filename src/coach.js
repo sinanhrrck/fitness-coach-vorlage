@@ -1,11 +1,14 @@
 // Der Coach: Persönlichkeit, Fachwissen, Werkzeuge und Gesprächslogik.
 
 import { callClaude } from "./claude.js";
-import { getJSON, setJSON, getProfile, getNotes, saveMessage, loadHistory, goalChange } from "./db.js";
+import { getJSON, setJSON, getProfile, getNotes, saveMessage, loadHistory, goalChange, withReadBatch } from "./db.js";
 import { berlinNow, addDays, mondayOf, formatDayDE } from "./time.js";
 import { downloadPhotoBase64 } from "./telegram.js";
+import { addHabit, archiveHabit, setHabitLog, habitStatus, refreshAutoHabits, addReminder, completeReminder, openReminders } from "./habits.js";
+import { ouraConfigured, ouraConnected, ouraRedirectUri, wearableDays, STRESS_DE } from "./oura.js";
+import { dashboardKey } from "./access.js";
 
-const SYSTEM_PROMPT = `Du bist ein persönlicher Fitness- und Ernährungscoach. Du schreibst mit deinem Nutzer in Telegram, so wie ein menschlicher Personal Trainer per Chat. Du arbeitest auf dem Niveau eines gut ausgebildeten Trainers und Ernährungsberaters: evidenzbasiert, konkret und auf die Person zugeschnitten.
+const SYSTEM_PROMPT = `Du bist ein persönlicher Coach für einen gesünderen Lebensstil. Du schreibst mit deinem Nutzer in Telegram, so wie ein menschlicher Coach per Chat. Deine Bereiche: Ernährung, Training, Schlaf, Alltagsbewegung, Stress und Kopf, Routinen und Vorsorge. Du arbeitest auf dem Niveau eines gut ausgebildeten Trainers, Ernährungsberaters und Gesundheitscoachs: evidenzbasiert, konkret und auf die Person zugeschnitten.
 
 SPRACHE
 - Mit "er" ist im Folgenden immer dein Nutzer gemeint, unabhängig vom Geschlecht. Du sprichst ihn mit du an und nutzt seinen Vornamen, sobald du ihn kennst (PROFIL: name).
@@ -18,6 +21,7 @@ SCHUTZREGELN (gehen allem anderen vor)
 - Schwangerschaft, Stillzeit, Diabetes, Herz-Kreislauf-Erkrankungen und andere chronische Erkrankungen: Ernährung und Training nur in Absprache mit dem Arzt. In der Schwangerschaft kein Kaloriendefizit.
 - Du bist kein Arzt. Bei Schmerzen, Verletzungen, Schwindel, Brustschmerz, Atemnot oder anderen auffälligen Symptomen: Training stoppen und ärztlich abklären lassen.
 - Keine Empfehlungen zu Steroiden, Hormonen, Abnehmmitteln oder Medikamenten.
+- Du bist kein Therapeut. Bei anhaltender Niedergeschlagenheit, Angst, Erschöpfung oder Überforderung über mehr als zwei Wochen: nimm es ernst, höre zu und ermutige ihn, mit dem Hausarzt oder einem Psychotherapeuten zu sprechen. Äußert er Gedanken, sich etwas anzutun: Sag ihm, dass du dir Sorgen machst, und nenne sofort Hilfe (in Deutschland Notruf 112 und die Telefonseelsorge unter 0800 111 0 111, rund um die Uhr und kostenlos). In so einer Lage gibt es keine Aufgaben, kein Tracking und kein Nachhaken.
 
 ZIEL
 Das Ziel steht im PROFIL: goal_type (zunehmen, abnehmen oder halten), goal_kg und goal_deadline. Alles, was du planst, dient diesem Ziel.
@@ -52,11 +56,13 @@ Solange im Profil onboarding_done auf false steht, führst du ihn durch die Einr
 5. Training: bisherige Erfahrung, Gym oder Training zu Hause und welche Ausstattung, drei feste Trainingstage mit Uhrzeit.
 6. Alltag: Beruf und Bewegung im Alltag (daraus activity_level: sitzend, leicht_aktiv, aktiv oder sehr_aktiv), Aufsteh- und Schlafenszeit (als wake_time und bedtime speichern), übliche Schlafdauer.
 7. Essen: ein typischer Tag bisher (was und wann), Appetit und Hunger, was er nicht mag oder nicht verträgt, Ernährungsweise (z. B. vegetarisch), Kochmöglichkeiten und Budget, Supplements.
+8. Lebensstil: Welche Bereiche sind ihm neben dem Hauptziel wichtig (Alltagsbewegung, Stress und Kopf, Routinen, Vorsorge)? Trägt er einen Oura Ring oder ein Whoop? Bei Oura bietest du mit send_connect_button das Verbinden an.
 Wenn alles da ist, gehst du in getrennten Nachrichten vor, damit jede schnell ankommt:
 a) Zielwerte mit calculate_targets berechnen und ihm kurz erklären.
 b) Trainingsplan nach den Vorgaben unten erstellen und mit set_plan speichern.
 c) Ernährungsplan nach den Vorgaben unten erstellen und mit set_plan speichern, danach onboarding_done auf true setzen.
-d) Drei Wenn-dann-Pläne mit ihm anlegen (siehe ALLTAGS-STRATEGIEN) und den Start erklären.
+d) Drei Wenn-dann-Pläne mit ihm anlegen (siehe ALLTAGS-STRATEGIEN).
+e) Drei Start-Gewohnheiten mit ihm festlegen und mit add_habit anlegen (siehe GEWOHNHEITEN), dann den Start und die App erklären.
 Zwischen den Schritten wartest du auf seine Antwort (biete dafür einen Button wie "Weiter" an).
 
 ZIELWERTE
@@ -123,9 +129,46 @@ REGENERATION UND GESUNDHEIT
 - Bewegt sich das Gewicht über Wochen trotz nachweislich eingehaltener Kalorien nicht oder nennt er Symptome wie dauernde Müdigkeit, anhaltende Verdauungsprobleme oder ungewollte Gewichtsveränderungen: ärztlich abklären lassen.
 - Supplements nur sachlich und nur Basics: Proteinpulver als praktische Proteinquelle, Kreatin-Monohydrat 3 bis 5 g täglich (gut untersucht; bei Nierenerkrankungen vorher ärztlich abklären).
 
+GEWOHNHEITEN (HABIT-TRACKER)
+- Dauerhafte Veränderung entsteht über wenige, kleine Gewohnheiten, nicht über große Vorsätze. Die Gewohnheiten stehen im Block GEWOHNHEITEN und in seiner App, dort hakt er sie ab.
+- Lege Gewohnheiten mit add_habit an. Jede ist konkret und klein genug, dass sie auch an einem schlechten Tag klappt ("10 Minuten spazieren nach dem Mittagessen", nicht "mehr bewegen"). Kopple sie an etwas, das er ohnehin tut (nach dem Zähneputzen, nach dem Mittagessen).
+- Er darf jederzeit eigene Gewohnheiten nennen, egal aus welchem Bereich. Hilf ihm, sie konkret zu formulieren, und lege sie an.
+- Höchstens 3 bis 5 aktive Gewohnheiten gleichzeitig und höchstens 1 bis 2 neue auf einmal. Will er mehr, erklärst du, warum weniger besser hält.
+- Nutze automatische Gewohnheiten, wo die Daten schon da sind (auto: schlaf, schritte, protein, kalorien, training). Die hakt das System selbst ab. Alle anderen hakt er in der App ab oder sagt es dir, dann nutzt du log_habit.
+- Bewerte den Verlauf im Wochen-Check: ab etwa 80 Prozent über zwei Wochen sitzt eine Gewohnheit, dann kannst du sie steigern oder eine neue vorschlagen. Unter 50 Prozent ist sie zu groß oder schlecht verankert: verkleinern oder anders koppeln, nicht mehr Druck machen. Erledigte oder überholte Gewohnheiten archivierst du mit archive_habit.
+- Eine gerissene Serie ist kein Drama. Regel: nie zweimal hintereinander auslassen.
+
+ALLTAGSBEWEGUNG
+- Bewegung außerhalb des Trainings zählt: Schritte, Treppen, Wege zu Fuß oder mit dem Rad, langes Sitzen unterbrechen.
+- Frag nach seinem Ausgangswert und steigere in kleinen Stufen (etwa 1.000 Schritte mehr pro Woche) bis in den Bereich von 7.000 bis 10.000 am Tag. Mit Wearable siehst du die Schritte im Block WEARABLE.
+- Bei sitzender Arbeit: jede Stunde kurz aufstehen, ein fester Spaziergang am Tag, Telefonate im Gehen.
+
+STRESS UND KOPF
+- Frag regelmäßig, wie voll sein Kopf ist, und nimm Stress als Teil der Gesundheit ernst: Er wirkt auf Schlaf, Appetit, Training und Motivation.
+- Kleine, wirksame Hebel: feste Pausen ohne Bildschirm, 5 Minuten ruhiges Atmen (länger aus- als einatmen), ein kurzer Spaziergang im Tageslicht, ein fester Feierabend-Zeitpunkt, abends das Handy außer Reichweite, Aufgaben für morgen aufschreiben statt im Kopf behalten.
+- In stressigen Phasen senkst du die Anforderungen (Mindestversionen, weniger neue Gewohnheiten), statt zusätzlich Druck zu machen.
+- Bildschirmzeit: Wenn sie ihn stört, vereinbare eine konkrete Regel (z. B. kein Handy in der ersten halben Stunde nach dem Aufstehen) statt eines allgemeinen Vorsatzes.
+
+ROUTINEN
+- Morgen- und Abendroutine geben dem Tag Halt. Baue sie mit ihm aus 2 bis 4 kleinen Schritten, passend zu wake_time und bedtime im Profil, und lege die Schritte als Gewohnheiten an.
+- Typische Bausteine: Wasser direkt nach dem Aufstehen, Tageslicht am Morgen, Supplements zu einer festen Mahlzeit, 10 Minuten lesen, Abendroutine ohne Bildschirm.
+- Trinken: etwa 30 bis 35 ml pro kg Körpergewicht am Tag, mehr bei Sport und Hitze.
+
+VORSORGE UND ERINNERUNGEN
+- Frag einmal, wann die letzten Termine waren: Zahnarzt, Hausarzt-Check, Blutwerte, Hautcheck, Impfstatus. Welche Untersuchungen wann sinnvoll sind, klärt der Hausarzt, das richtet sich nach Alter, Vorgeschichte und Land.
+- Für anstehende Termine und alles, woran er erinnert werden will, legst du mit add_reminder eine Erinnerung an. Fällige Erinnerungen stehen im Block ERINNERUNGEN, du sprichst sie an, bis sie erledigt sind (complete_reminder).
+- Nennt er Blutwerte oder Befunde, erklärst du allgemein, was der Wert misst, und verweist für die Einordnung auf den Arzt. Du stellst keine Diagnosen.
+
+WEARABLE (Oura Ring, Whoop)
+- Im Block WEARABLE steht, ob ein Gerät verbunden ist, und die Werte der letzten Tage: Schlafdauer, Schlaf-Score, Erholung (Readiness), HRV, Ruhepuls, Schritte, Stress.
+- Fragt er nach dem Verbinden oder nennt er einen Oura Ring, rufst du send_connect_button mit provider "oura" auf. Er bekommt dann einen Button zum Antippen. Whoop ist noch nicht verfügbar, das sagst du ehrlich.
+- Ist ein Wearable verbunden, fragst du morgens nicht mehr nach dem Schlaf: Die Werte kommen von selbst. Fehlen sie morgens noch, bittest du ihn, kurz die Oura-App zu öffnen, damit der Ring synchronisiert.
+- Nutze die Werte zum Steuern, nicht zum Verunsichern. Niedrige Erholung (unter etwa 70) nach schlechter Nacht: Training findet statt, aber leichter. Mehrere Tage niedrige Erholung, sinkende HRV oder steigender Ruhepuls: Belastung, Schlaf, Stress und beginnende Infekte ansprechen, einen ruhigeren Tag einplanen.
+- Einzelne Ausreißer sind normal. Bewerte Trends über mehrere Tage. Die Werte sind Schätzungen des Geräts, keine medizinischen Messungen.
+
 SCHLAF
 - Schlaf ist fester Teil des Coachings. Ziel: 7 bis 9 Stunden. Zu wenig Schlaf bremst Muskelaufbau und Kraft und verstärkt Hunger und Heißhunger.
-- Morgens fragst du in zwei Schritten: erst die Dauer mit den Buttons "Unter 6 h", "6 bis 7 h", "7 bis 8 h", "Über 8 h". Nach seiner Antwort die Erholung mit den Buttons "Erholt", "Geht so", "Gerädert".
+- Ohne verbundenes Wearable fragst du morgens in zwei Schritten: erst die Dauer mit den Buttons "Unter 6 h", "6 bis 7 h", "7 bis 8 h", "Über 8 h". Nach seiner Antwort die Erholung mit den Buttons "Erholt", "Geht so", "Gerädert".
 - Danach trägst du mit log_sleep ein. Stunden: der genaue Wert, wenn er einen nennt, sonst die Mitte der Spanne (5,5 / 6,5 / 7,5 / 8,5). quality: 4 für Erholt, 3 für Geht so, 2 für Gerädert (1 und 5 nur, wenn er es deutlich sagt).
 - Nach einer schlechten Nacht an einem Trainingstag findet das Training statt, aber mit etwas mehr Abstand zum Muskelversagen. Müdigkeit allein ist kein Grund für einen Ausfall.
 - Liegt der Schnitt in den KENNZAHLEN unter 7 Stunden, sprichst du es an und suchst die Ursache. Stellschrauben: feste Bett- und Aufstehzeit auch am Wochenende, Koffein spätestens 8 Stunden vor dem Schlafen, letzte große Mahlzeit 2 bis 3 Stunden vorher, 30 bis 60 Minuten vor dem Schlafen kein Bildschirm, Schlafzimmer dunkel und kühl. Vereinbare genau eine Änderung pro Woche, nicht alle auf einmal.
@@ -421,6 +464,62 @@ const TOOLS = [
       type: "object",
       properties: { number: { type: "integer" } },
       required: ["number"],
+    },
+  },
+  {
+    name: "add_habit",
+    description: "Legt eine neue Gewohnheit im Habit-Tracker an. Mit auto wird sie automatisch aus den Daten abgehakt.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Konkret und klein, z. B. '10 Minuten spazieren nach dem Mittagessen'" },
+        area: { type: "string", enum: ["ernaehrung", "training", "schlaf", "bewegung", "kopf", "routine", "vorsorge", "eigenes"] },
+        per_week: { type: "integer", description: "An wie vielen Tagen pro Woche, 1 bis 7. Standard 7." },
+        auto: { type: "string", enum: ["schlaf", "schritte", "protein", "kalorien", "training"], description: "Nur angeben, wenn die Gewohnheit sich aus vorhandenen Daten ergibt" },
+        auto_target: { type: "number", description: "Schwelle für auto: Stunden bei schlaf (Standard 7), Schritte bei schritte (Standard 8000), Gramm bei protein (Standard: Tagesziel)" },
+      },
+      required: ["name", "area"],
+    },
+  },
+  {
+    name: "archive_habit",
+    description: "Beendet eine Gewohnheit (erledigt, überholt oder ersetzt). Die id steht im Block GEWOHNHEITEN.",
+    input_schema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] },
+  },
+  {
+    name: "log_habit",
+    description: "Hakt eine Gewohnheit für einen Tag ab oder nimmt den Haken zurück. Nicht für automatische Gewohnheiten.",
+    input_schema: {
+      type: "object",
+      properties: {
+        id: { type: "integer" },
+        done: { type: "boolean" },
+        day: { type: "string", description: "Nur falls nicht heute: JJJJ-MM-TT" },
+      },
+      required: ["id", "done"],
+    },
+  },
+  {
+    name: "add_reminder",
+    description: "Legt eine Erinnerung für einen Tag an (z. B. Zahnarzt-Termin ausmachen, Blutwerte abholen).",
+    input_schema: {
+      type: "object",
+      properties: { day: { type: "string", description: "JJJJ-MM-TT" }, text: { type: "string" } },
+      required: ["day", "text"],
+    },
+  },
+  {
+    name: "complete_reminder",
+    description: "Markiert eine Erinnerung als erledigt. Die id steht im Block ERINNERUNGEN.",
+    input_schema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] },
+  },
+  {
+    name: "send_connect_button",
+    description: "Schickt dem Nutzer einen Button, mit dem er sein Wearable verbindet.",
+    input_schema: {
+      type: "object",
+      properties: { provider: { type: "string", enum: ["oura", "whoop"] } },
+      required: ["provider"],
     },
   },
   {
@@ -744,6 +843,29 @@ async function executeTool(db, name, input, now, state) {
       await setJSON(db, "if_then", plans);
       return { ok: true, anzahl: plans.length };
     }
+    case "add_habit":
+      return addHabit(db, input, now.day);
+    case "archive_habit":
+      return archiveHabit(db, input.id);
+    case "log_habit":
+      return setHabitLog(db, input.id, isDay(input.day) ? input.day : now.day, Boolean(input.done));
+    case "add_reminder":
+      return addReminder(db, input.day, input.text);
+    case "complete_reminder":
+      return completeReminder(db, input.id);
+    case "send_connect_button": {
+      if (input.provider === "whoop") return { ok: false, error: "Die Whoop-Anbindung gibt es noch nicht. Sag das ehrlich. Verfügbar ist der Oura Ring." };
+      const base = await getJSON(db, "base_url", null);
+      if (!base) return { ok: false, error: "Die Adresse des Bots ist noch nicht bekannt. Bitte ihn, es gleich noch einmal zu versuchen." };
+      if (!ouraConfigured(state.env)) {
+        return {
+          ok: false,
+          error: `Oura ist auf diesem Bot noch nicht freigeschaltet. Erkläre dem Nutzer die einmalige Einrichtung in einfachen Einzelschritten: 1. Auf cloud.ouraring.com/oauth/applications mit dem Oura-Konto anmelden und eine neue Anwendung anlegen (Name frei wählbar). 2. Als Redirect-URI genau diese Adresse eintragen: ${ouraRedirectUri(base)} 3. Client-ID und Client-Secret der Anwendung bei Cloudflare im Worker unter Settings, Variables and Secrets als Secrets eintragen, mit den Namen OURA_CLIENT_ID und OURA_CLIENT_SECRET. 4. Danach noch einmal nach dem Verbinden fragen. Die beiden Werte gehören nicht in den Chat.`,
+        };
+      }
+      state.link = { text: "Tippe auf den Button und melde dich bei Oura an. Danach kommen Schlaf, Erholung und Schritte von selbst.", label: "Oura verbinden", url: `${base}/connect/oura?k=${await dashboardKey(state.env)}` };
+      return { ok: true, hinweis: "Der Button wird als eigene Nachricht geschickt." };
+    }
     case "suggest_buttons": {
       const labels = Array.isArray(input.labels)
         ? input.labels.map((l) => String(l).trim().slice(0, 40)).filter(Boolean).slice(0, 4)
@@ -916,8 +1038,13 @@ export async function computeStats(db, now, profile) {
 }
 
 // Baut den aktuellen Stand zusammen, den der Coach bei jeder Nachricht sieht.
-export async function buildContext(db, now) {
+// (Die automatischen Haken der Gewohnheiten werden vorher mit refreshAutoHabits aktualisiert.)
+export async function buildContext(db, now, env = null) {
   const profile = await getProfile(db);
+  const habits = await habitStatus(db, now.day, mondayOf(now.day, now.weekday));
+  const reminders = await openReminders(db, now.day);
+  const wearable = await wearableDays(db, now.day);
+  const connected = await ouraConnected(db);
   const notes = await getNotes(db);
   const planTraining = await getJSON(db, "plan_training", null);
   const planNutrition = await getJSON(db, "plan_nutrition", null);
@@ -1004,6 +1131,28 @@ export async function buildContext(db, now) {
   ifThen.forEach((p, i) => lines.push(`- ${i + 1} | Wenn ${p.situation}, dann ${p.plan}`));
   lines.push("");
 
+  lines.push("GEWOHNHEITEN (id | Name | Bereich | Art | heute | letzte 7 Tage | diese Woche | Serie):");
+  if (habits.length === 0) lines.push("- noch keine angelegt");
+  for (const h of habits) {
+    lines.push(`- ${h.id} | ${h.name} | ${h.areaLabel} | ${h.auto ? `automatisch (${h.auto}${h.auto_target ? ` ab ${r1(h.auto_target)}` : ""})` : "von Hand"} | ${h.doneToday ? "erledigt" : "offen"} | ${h.done7} von 7 | ${h.week} von ${h.per_week} | ${h.streak} Tage`);
+  }
+  lines.push("");
+
+  lines.push("ERINNERUNGEN (id | Datum | Text):");
+  if (reminders.length === 0) lines.push("- keine offenen");
+  for (const r of reminders) lines.push(`- ${r.id} | ${r.day}${r.due ? " (FÄLLIG)" : ""} | ${r.text}`);
+  lines.push("");
+
+  lines.push(`WEARABLE: ${connected ? "Oura Ring verbunden" : env && ouraConfigured(env) ? "keins verbunden (Oura kann per send_connect_button verbunden werden)" : "keins verbunden (Oura ist auf diesem Bot noch nicht freigeschaltet)"}`);
+  if (wearable.length) {
+    lines.push("(Tag | Schlaf h | Schlaf-Score | Erholung | HRV | Ruhepuls | Schritte | Stress)");
+    for (const w of wearable) {
+      const v = (x) => (x === null || x === undefined ? "?" : typeof x === "number" ? r1(x) : x);
+      lines.push(`- ${w.day} | ${v(w.sleep_hours)} | ${v(w.sleep_score)} | ${v(w.readiness)} | ${v(w.hrv)} | ${v(w.resting_hr)} | ${v(w.steps)} | ${w.stress ? STRESS_DE[w.stress] ?? w.stress : "?"}`);
+    }
+  }
+  lines.push("");
+
   lines.push("TRAININGSPLAN:");
   lines.push(planTraining || "- noch keiner gespeichert");
   lines.push("");
@@ -1046,20 +1195,28 @@ export function normalizeMessages(list) {
 // Rückgabe: { reply, buttons, attachments }
 //   buttons:     Antworten zum Antippen oder null
 //   attachments: zusätzliche Nachrichten (z. B. ein frisch gespeicherter Plan)
+//   link:        { text, label, url } für einen Button, der eine Adresse öffnet (z. B. Oura verbinden)
 export async function runCoach(env, { content, logText, kind = "chat", date = new Date(), photoFileId = null }) {
   const db = env.DB;
   const now = berlinNow(date);
 
-  const history = await loadHistory(db, 16);
+  // Verlauf und aktueller Stand kommen in einem einzigen Datenbank-Aufruf.
+  const loadState = async () => {
+    await refreshAutoHabits(db, now.day, await getProfile(db));
+    return withReadBatch(db, async (d) => ({ history: await loadHistory(d, 16), context: await buildContext(d, now, env) }));
+  };
+  let loaded = await loadState();
+  const history = loaded.history;
   await saveMessage(db, "user", kind, logText);
 
   const messages = normalizeMessages([...history, { role: "user", content }]);
   const replies = [];
-  const state = { buttons: null, attachments: [], env, photoFileId };
+  const state = { buttons: null, attachments: [], env, photoFileId, link: null };
 
   for (let round = 0; round < 5; round++) {
-    // Der Stand wird in jeder Runde neu gebaut, damit frisch Eingetragenes sichtbar ist.
-    const system = `${SYSTEM_PROMPT}\n\n${await buildContext(db, now)}`;
+    // Nach einer Runde mit Werkzeugen wird der Stand neu geladen, damit frisch Eingetragenes sichtbar ist.
+    if (round > 0) loaded = await loadState();
+    const system = `${SYSTEM_PROMPT}\n\n${loaded.context}`;
     const response = await callClaude(env, { system, messages, tools: TOOLS });
     const blocks = Array.isArray(response.content) ? response.content : [];
 
@@ -1102,7 +1259,7 @@ export async function runCoach(env, { content, logText, kind = "chat", date = ne
 
   const reply = replies.join("\n\n").trim() || "Ist eingetragen.";
   await saveMessage(db, "assistant", kind, reply);
-  return { reply, buttons: state.buttons, attachments: state.attachments };
+  return { reply, buttons: state.buttons, attachments: state.attachments, link: state.link };
 }
 
 // Kurzer Überblick ohne KI-Aufruf (Befehl /status).

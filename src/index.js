@@ -4,10 +4,13 @@
 //   Zeitauslöser    -> automatische Check-ins (siehe checkins.js)
 
 import { ensureSchema, getJSON, setJSON, claimOnce } from "./db.js";
-import { tg, sendText, sendCoachReply, sendTyping, pickPhoto, downloadPhotoBase64, MENU, setDashboardLink } from "./telegram.js";
+import { tg, sendText, sendCoachReply, sendLinkButton, sendTyping, pickPhoto, downloadPhotoBase64, MENU, setDashboardLink } from "./telegram.js";
 import { runCoach, statusText, planText } from "./coach.js";
 import { runCheckins } from "./checkins.js";
-import { dashboardResponse, dashboardUrl } from "./dashboard.js";
+import { dashboardResponse, manifestResponse, habitApi } from "./dashboard.js";
+import { dashboardUrl, dashboardKey, keyMatches } from "./access.js";
+import { ouraConfigured, ouraConnected, ouraStart, ouraFinish, ouraDisconnect, ouraRedirectUri, syncOura } from "./oura.js";
+import { ICON_180, ICON_192, ICON_512, iconResponse } from "./icons.js";
 
 const HELP = [
   "So nutzt du mich:",
@@ -16,13 +19,17 @@ const HELP = [
   "- Gewicht schicken, z. B. 62,4",
   "- Nach dem Training Übungen, Sätze und Gewichte schicken",
   "- Fragen stellen, Rezepte wünschen, Probleme schildern",
+  "- Gewohnheiten: sag mir, was du dir angewöhnen willst. Abhaken kannst du in der App oder hier im Chat",
+  "- Erinnerungen: sag mir, woran ich dich erinnern soll (z. B. Zahnarzt-Termin)",
+  "- Oura Ring: mit /verbinden kommen Schlaf, Erholung und Schritte von selbst",
   "",
-  "Unter dem Eingabefeld findest du Buttons für Status, Plan, Essensvorschlag und das heutige Training.",
+  "Unter dem Eingabefeld findest du Buttons für Status, Plan, Essensvorschlag, das heutige Training und deine App.",
   "",
   "Befehle:",
   "/status - Tagesstand, Gewicht, Trainings der Woche",
   "/plan - Trainings- und Ernährungsplan",
-  "/dashboard - Link zu deinem Dashboard",
+  "/app - Link zu deiner App (für den Home-Bildschirm)",
+  "/verbinden - Oura Ring verbinden",
   "/hilfe - diese Übersicht",
 ].join("\n");
 
@@ -73,15 +80,37 @@ async function handleUpdate(env, update) {
       await sendText(env, chatId, await planText(db));
       return;
     }
-    if (text === "/dashboard" || text === MENU.dashboard) {
+    if (text === "/app" || text === "/dashboard" || text === MENU.dashboard) {
       const link = await getJSON(db, "dashboard_url", null);
       await sendText(
         env,
         chatId,
         link
-          ? `Dein Dashboard:\n${link}\n\nDer Link ist nur für dich. Wer ihn kennt, sieht deine Daten, also nicht weitergeben. Im Browser kannst du ihn zum Home-Bildschirm hinzufügen.`
-          : "Das Dashboard ist gleich bereit. Schreib mir kurz irgendetwas und versuch es dann nochmal."
+          ? `Deine App:\n${link}\n\nSo kommt sie auf den Home-Bildschirm: Link im Browser öffnen (iPhone: Safari), auf Teilen tippen und "Zum Home-Bildschirm" wählen.\n\nDer Link ist nur für dich. Wer ihn kennt, sieht deine Daten, also nicht weitergeben.`
+          : "Die App ist gleich bereit. Schreib mir kurz irgendetwas und versuch es dann nochmal."
       );
+      return;
+    }
+    if (text === "/verbinden") {
+      const base = await getJSON(db, "base_url", null);
+      if (!ouraConfigured(env) || !base) {
+        await sendText(
+          env,
+          chatId,
+          `Oura ist auf diesem Bot noch nicht freigeschaltet. Einmalig nötig:\n\n1. Auf cloud.ouraring.com/oauth/applications anmelden und eine neue Anwendung anlegen.\n2. Als Redirect-URI eintragen:\n${base ? ouraRedirectUri(base) : "(Adresse deines Bots)/connect/oura/callback"}\n3. Client-ID und Client-Secret bei Cloudflare im Worker unter Settings, Variables and Secrets als Secrets eintragen: OURA_CLIENT_ID und OURA_CLIENT_SECRET.\n4. Danach noch einmal /verbinden schreiben.`
+        );
+        return;
+      }
+      if (await ouraConnected(db)) {
+        await sendText(env, chatId, "Dein Oura Ring ist schon verbunden. Mit /trennen löst du die Verbindung.");
+        return;
+      }
+      await sendLinkButton(env, chatId, { text: "Tippe auf den Button und melde dich bei Oura an. Danach kommen Schlaf, Erholung und Schritte von selbst.", label: "Oura verbinden", url: `${base}/connect/oura?k=${await dashboardKey(env)}` });
+      return;
+    }
+    if (text === "/trennen") {
+      await ouraDisconnect(db);
+      await sendText(env, chatId, "Die Verbindung zu Oura ist getrennt. Bereits übertragene Werte bleiben erhalten.");
       return;
     }
     if (text === "/hilfe" || text === "/help") {
@@ -133,6 +162,37 @@ async function rememberDashboardLink(env, origin) {
   const link = await dashboardUrl(env, origin);
   setDashboardLink(link);
   if ((await getJSON(env.DB, "dashboard_url", null)) !== link) await setJSON(env.DB, "dashboard_url", link);
+  if ((await getJSON(env.DB, "base_url", null)) !== origin) await setJSON(env.DB, "base_url", origin);
+}
+
+const page = (title, text, status = 200) =>
+  new Response(
+    `<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><body style="margin:0;background:#000;color:#f2f2f2;font:17px/1.5 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh"><main style="max-width:26em;padding:32px"><h1 style="font-size:24px;margin:0 0 12px">${title}</h1><p style="color:#9c9c9c;margin:0">${text}</p></main></body></html>`,
+    { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } }
+  );
+
+// Verbinden mit Oura: Start (Weiterleitung zu Oura) und Rückkehr.
+async function ouraRoutes(env, url, path) {
+  await ensureSchema(env.DB);
+  if (!ouraConfigured(env)) return page("Oura ist noch nicht freigeschaltet", "Auf diesem Bot fehlen noch OURA_CLIENT_ID und OURA_CLIENT_SECRET. Schreib im Chat /verbinden, dort stehen die Schritte.", 400);
+  if (path === "/connect/oura") {
+    if (!(await keyMatches(env, url.searchParams.get("k") || ""))) return page("Kein Zugriff", "Öffne das Verbinden über den Button im Telegram-Chat.", 403);
+    return Response.redirect(await ouraStart(env, url.origin), 302);
+  }
+  const result = await ouraFinish(env, url.origin, url);
+  if (!result.ok) return page("Verbinden hat nicht geklappt", result.reason, 400);
+  const sync = await syncOura(env, new Date(), { force: true }).catch((err) => ({ ok: false, reason: String(err?.message || err) }));
+  const chatId = await getJSON(env.DB, "owner_chat_id", null);
+  if (chatId) {
+    await sendText(
+      env,
+      chatId,
+      sync.ok
+        ? "Dein Oura Ring ist verbunden. Schlaf, Erholung, Schritte und Stress kommen ab jetzt von selbst, nach dem Schlaf frage ich morgens nicht mehr. Die Werte erscheinen, sobald dein Ring mit der Oura-App synchronisiert hat."
+        : `Dein Oura Ring ist verbunden, der erste Abgleich hat aber nicht geklappt (${sync.reason}). Ich versuche es in einer halben Stunde wieder.`
+    ).catch(() => {});
+  }
+  return page("Oura ist verbunden", "Du kannst diese Seite schließen und zurück zu Telegram gehen.");
 }
 
 async function setup(env, url) {
@@ -152,6 +212,8 @@ async function setup(env, url) {
     commands: [
       { command: "status", description: "Tagesstand, Gewicht, Trainings" },
       { command: "plan", description: "Trainings- und Ernährungsplan" },
+      { command: "app", description: "Link zu deiner App" },
+      { command: "verbinden", description: "Oura Ring verbinden" },
       { command: "hilfe", description: "So nutzt du den Coach" },
     ],
   });
@@ -180,7 +242,32 @@ export default {
       return new Response("ok");
     }
 
-    if (request.method === "GET" && path === "/dashboard") {
+    if (request.method === "GET" && (path === "/connect/oura" || path === "/connect/oura/callback")) {
+      try {
+        return await ouraRoutes(env, url, path);
+      } catch (err) {
+        console.error("Oura Fehler:", err);
+        return page("Verbinden hat nicht geklappt", String(err?.message || err).slice(0, 200), 500);
+      }
+    }
+    if (request.method === "GET" && path === "/apple-touch-icon.png") return iconResponse(ICON_180);
+    if (request.method === "GET" && path === "/icon-192.png") return iconResponse(ICON_192);
+    if (request.method === "GET" && path === "/icon-512.png") return iconResponse(ICON_512);
+    if (request.method === "GET" && path === "/app.webmanifest") {
+      if (!(await keyMatches(env, url.searchParams.get("k") || ""))) return new Response("Kein Zugriff.", { status: 403 });
+      return manifestResponse(url.searchParams.get("k"));
+    }
+    if (request.method === "POST" && path === "/api/habit") {
+      try {
+        await ensureSchema(env.DB);
+        return await habitApi(env, request, url);
+      } catch (err) {
+        console.error("Habit-API Fehler:", err);
+        return new Response(JSON.stringify({ ok: false, error: "Fehler beim Speichern." }), { status: 500, headers: { "content-type": "application/json" } });
+      }
+    }
+
+    if (request.method === "GET" && (path === "/dashboard" || path === "/app")) {
       try {
         await ensureSchema(env.DB);
         return await dashboardResponse(env, url);

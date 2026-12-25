@@ -1,5 +1,7 @@
 // Datenbank (Cloudflare D1). Die Tabellen legt der Bot beim ersten Start selbst an.
 
+import { SEED_PROFILE, SEED_NOTES } from "./seed.js";
+
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS kv (
      key TEXT PRIMARY KEY,
@@ -70,6 +72,45 @@ const SCHEMA = [
      note TEXT,
      ts TEXT NOT NULL
    )`,
+  `CREATE TABLE IF NOT EXISTS habits (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     name TEXT NOT NULL,
+     area TEXT NOT NULL DEFAULT 'eigenes',
+     per_week INTEGER NOT NULL DEFAULT 7,
+     auto TEXT,
+     auto_target REAL,
+     created TEXT NOT NULL,
+     archived INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE TABLE IF NOT EXISTS habit_logs (
+     habit_id INTEGER NOT NULL,
+     day TEXT NOT NULL,
+     done INTEGER NOT NULL DEFAULT 1,
+     source TEXT,
+     ts TEXT NOT NULL,
+     PRIMARY KEY (habit_id, day)
+   )`,
+  `CREATE TABLE IF NOT EXISTS reminders (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     day TEXT NOT NULL,
+     text TEXT NOT NULL,
+     done INTEGER NOT NULL DEFAULT 0,
+     ts TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS wearable_days (
+     day TEXT NOT NULL,
+     source TEXT NOT NULL,
+     sleep_hours REAL,
+     sleep_score INTEGER,
+     readiness INTEGER,
+     hrv REAL,
+     resting_hr REAL,
+     steps INTEGER,
+     active_kcal REAL,
+     stress TEXT,
+     ts TEXT NOT NULL,
+     PRIMARY KEY (day, source)
+   )`,
   `CREATE TABLE IF NOT EXISTS sent (
      key TEXT PRIMARY KEY,
      ts TEXT NOT NULL
@@ -87,6 +128,73 @@ export async function ensureSchema(db) {
 // Nur für Tests: erzwingt, dass das Schema neu angelegt wird.
 export function resetSchemaFlag() {
   schemaReady = false;
+}
+
+// ---------------------------------------------------------------
+// Lesezugriffe bündeln
+// Cloudflare erlaubt im Gratis-Plan nur 50 Aufrufe nach außen pro Durchlauf
+// (Datenbank, Telegram und Claude zusammen). Deshalb werden viele Abfragen
+// zu einem einzigen Datenbank-Aufruf zusammengefasst:
+//   1. Probelauf: Die Funktion läuft einmal ohne Datenbank, dabei wird nur
+//      notiert, welche Abfragen sie stellt.
+//   2. Alle notierten Abfragen gehen in einem Rutsch an die Datenbank.
+//   3. Die Funktion läuft noch einmal und bekommt die Antworten aus dem Vorrat.
+// Abfragen, die im Probelauf nicht vorkamen, gehen ganz normal einzeln raus.
+// Schreibt die Funktion etwas, wird der Vorrat verworfen (er wäre sonst veraltet).
+// ---------------------------------------------------------------
+function batchingDb(db, mode, store) {
+  const keyOf = (sql, args) => `${sql}\u0000${JSON.stringify(args)}`;
+  const statement = (sql, args) => ({
+    bind: (...next) => statement(sql, next),
+    real: () => (args.length ? db.prepare(sql).bind(...args) : db.prepare(sql)),
+    async all() {
+      const key = keyOf(sql, args);
+      if (mode === "record") {
+        store.set(key, { sql, args });
+        return { results: [] };
+      }
+      if (store.has(key)) return { results: store.get(key) };
+      return this.real().all();
+    },
+    async first() {
+      const key = keyOf(sql, args);
+      if (mode === "record") {
+        store.set(key, { sql, args });
+        return null;
+      }
+      if (store.has(key)) return store.get(key)[0] ?? null;
+      return this.real().first();
+    },
+    async run() {
+      if (mode === "record") return { meta: { changes: 0, last_row_id: null } };
+      store.clear();
+      return this.real().run();
+    },
+  });
+  return {
+    prepare: (sql) => statement(sql, []),
+    async batch(statements) {
+      if (mode === "record") return [];
+      store.clear();
+      return db.batch(statements.map((s) => (typeof s.real === "function" ? s.real() : s)));
+    },
+  };
+}
+
+export async function withReadBatch(db, fn) {
+  const wanted = new Map();
+  try {
+    await fn(batchingDb(db, "record", wanted));
+  } catch {
+    // Der Probelauf arbeitet mit leeren Antworten und darf scheitern.
+  }
+  const list = [...wanted.entries()];
+  const cache = new Map();
+  if (list.length) {
+    const results = await db.batch(list.map(([, q]) => (q.args.length ? db.prepare(q.sql).bind(...q.args) : db.prepare(q.sql))));
+    list.forEach(([key], i) => cache.set(key, results[i]?.results ?? []));
+  }
+  return fn(batchingDb(db, "replay", cache));
 }
 
 export async function getJSON(db, key, fallback = null) {
@@ -138,6 +246,8 @@ export async function cleanup(db) {
   // (Essen, Gewicht, Training, Pläne, Notizen) liegt in eigenen Tabellen.
   const msgCutoff = new Date(Date.now() - 60 * 24 * 3600 * 1000).toISOString();
   await db.prepare("DELETE FROM messages WHERE ts < ?").bind(msgCutoff).run();
+  // Erledigte Erinnerungen, die älter als ein halbes Jahr sind
+  await db.prepare("DELETE FROM reminders WHERE done = 1 AND day < ?").bind(new Date(Date.now() - 180 * 24 * 3600 * 1000).toISOString().slice(0, 10)).run();
 }
 
 export const DEFAULT_PROFILE = {
@@ -179,9 +289,16 @@ export function goalChange(profile) {
 
 export async function getProfile(db) {
   const stored = await getJSON(db, "profile", {});
-  return { ...DEFAULT_PROFILE, ...stored };
+  const profile = { ...DEFAULT_PROFILE, ...SEED_PROFILE, ...stored };
+  // Ältere Versionen kannten nur "goal_gain_kg" (Zunahme in kg). Das wird hier übersetzt.
+  if (!profile.goal_type && Number.isFinite(Number(stored.goal_gain_kg)) && Number(stored.goal_gain_kg) !== 0) {
+    profile.goal_type = Number(stored.goal_gain_kg) > 0 ? "zunehmen" : "abnehmen";
+    profile.goal_kg = Math.abs(Number(stored.goal_gain_kg));
+  }
+  delete profile.goal_gain_kg;
+  return profile;
 }
 
 export async function getNotes(db) {
-  return getJSON(db, "notes", DEFAULT_NOTES);
+  return getJSON(db, "notes", [...SEED_NOTES]);
 }

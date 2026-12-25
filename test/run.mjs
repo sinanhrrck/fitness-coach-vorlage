@@ -9,7 +9,15 @@ import { resetSchemaFlag, ensureSchema, DEFAULT_PROFILE, goalChange } from "../s
 import { normalizeMessages, calculateTargets, computeStats, blockInfo } from "../src/coach.js";
 import { splitMessage, pickPhoto, buildKeyboard, MENU } from "../src/telegram.js";
 import { berlinNow, addDays, mondayOf } from "../src/time.js";
-import { dashboardKey, weightChart, kcalChart, arcGauge, sleepChart, strengthRows, renderDashboard, loadDashboardData } from "../src/dashboard.js";
+import { dashboardKey, weightChart, kcalChart, arcGauge, sleepChart, strengthRows, stepsChart, renderDashboard, loadDashboardData } from "../src/dashboard.js";
+import { habitStatus, refreshAutoHabits, addHabit, setHabitLog } from "../src/habits.js";
+import { mergeOuraDays, scoreToQuality, syncOura } from "../src/oura.js";
+import { getProfile } from "../src/db.js";
+import { SEED_PROFILE, SEED_NOTES } from "../src/seed.js";
+
+// Die Tests laufen immer ohne persönliche Startwerte, egal was in seed.js steht.
+for (const k of Object.keys(SEED_PROFILE)) delete SEED_PROFILE[k];
+SEED_NOTES.length = 0;
 
 // ---- Nachgebaute D1-Datenbank ----
 class Stmt {
@@ -22,16 +30,27 @@ class Stmt {
     return new Stmt(this.db, this.sql, args.map((a) => (a === undefined ? null : typeof a === "boolean" ? Number(a) : a)));
   }
   async first() {
+    dbCalls.n++;
     return this.db.prepare(this.sql).get(...this.args) ?? null;
   }
   async all() {
-    return { results: this.db.prepare(this.sql).all(...this.args) };
+    dbCalls.n++;
+    return this.allNow();
   }
   async run() {
+    dbCalls.n++;
+    return this.runNow();
+  }
+  allNow() {
+    return { results: this.db.prepare(this.sql).all(...this.args) };
+  }
+  runNow() {
     const r = this.db.prepare(this.sql).run(...this.args);
     return { meta: { changes: Number(r.changes), last_row_id: Number(r.lastInsertRowid) } };
   }
 }
+// Zählt die Aufrufe der Datenbank. Ein batch zählt wie bei Cloudflare als ein Aufruf.
+const dbCalls = { n: 0 };
 class FakeD1 {
   constructor() {
     this.db = new DatabaseSync(":memory:");
@@ -40,9 +59,8 @@ class FakeD1 {
     return new Stmt(this.db, sql);
   }
   async batch(stmts) {
-    const out = [];
-    for (const s of stmts) out.push(await s.run());
-    return out;
+    dbCalls.n++;
+    return stmts.map((s) => (/^\s*SELECT/i.test(s.sql) ? s.allNow() : s.runNow()));
   }
 }
 
@@ -83,8 +101,35 @@ globalThis.fetch = async (url, init = {}) => {
     assert.ok(next, "Unerwarteter Claude-Aufruf");
     return json({ content: next, stop_reason: next.some((b) => b.type === "tool_use") ? "tool_use" : "end_turn" });
   }
+  if (url.startsWith("https://api.ouraring.com/")) {
+    ouraCalls.push({ url, init });
+    return ouraHandler(url, init);
+  }
   throw new Error(`Unerwarteter Aufruf: ${url}`);
 };
+
+// Nachgestelltes Oura: Anmeldung und Daten
+const ouraCalls = [];
+let ouraData = {};
+let ouraTokenCount = 0;
+let ouraHandler = (url, init) => {
+  if (url === "https://api.ouraring.com/oauth/token") {
+    const body = new URLSearchParams(init.body);
+    assert.equal(init.headers["content-type"], "application/x-www-form-urlencoded");
+    assert.equal(body.get("client_id"), "oura-id");
+    assert.equal(body.get("client_secret"), "oura-secret");
+    if (body.get("grant_type") === "authorization_code" && body.get("code") !== "guter-code") return json({ error: "invalid_grant" }, 400);
+    if (body.get("grant_type") === "refresh_token" && body.get("refresh_token") !== `refresh-${ouraTokenCount}`) return json({ error: "invalid_grant", error_description: "refresh token already used" }, 400);
+    ouraTokenCount++;
+    return json({ token_type: "bearer", access_token: `access-${ouraTokenCount}`, refresh_token: `refresh-${ouraTokenCount}`, expires_in: ouraExpiresIn });
+  }
+  const m = /usercollection\/(\w+)\?start_date=(\d{4}-\d{2}-\d{2})&end_date=(\d{4}-\d{2}-\d{2})$/.exec(url);
+  assert.ok(m, `unerwartete Oura-Adresse: ${url}`);
+  assert.equal(init.headers.authorization, `Bearer access-${ouraTokenCount}`);
+  if (ouraData[m[1]] === "fehler") return json({ detail: "forbidden" }, 403);
+  return json({ data: ouraData[m[1]] ?? [], next_token: null });
+};
+let ouraExpiresIn = 2591999;
 
 const text = (t) => ({ type: "text", text: t });
 let toolCounter = 0;
@@ -686,6 +731,293 @@ await test("Plan-Zyklen: Blockzähler, Blockwoche und Kraftwerte", async () => {
   assert.match(claudeRequests.at(-1).system, /Kniebeuge: 3x8 mit 45 kg \[bester Satz 45 kg x 8\]/);
 });
 
+console.log("Gewohnheiten und Erinnerungen");
+
+await test("Startwerte: Vorlage ist leer, alte Profile werden übersetzt", async () => {
+  await withFreshCoach(async (setProfile) => {
+    let p = await getProfile(env.DB);
+    assert.deepEqual([p.name, p.goal_type, p.goal_kg, p.height_cm], [null, null, null, null]);
+    // Profil aus einer älteren Version (nur goal_gain_kg)
+    env.DB.db.prepare("INSERT INTO kv (key, value) VALUES ('profile', ?)").run(JSON.stringify({ name: "Alt", goal_gain_kg: 10, start_weight_kg: 62 }));
+    p = await getProfile(env.DB);
+    assert.deepEqual([p.goal_type, p.goal_kg, "goal_gain_kg" in p], ["zunehmen", 10, false]);
+    assert.equal(goalChange(p), 10);
+  });
+});
+
+await test("Gewohnheiten: anlegen, im Kontext sehen, von Hand abhaken, archivieren", async () => {
+  claudeQueue = [[
+    text("Drei Gewohnheiten stehen."),
+    tool("add_habit", { name: "10 Minuten lesen vor dem Schlafen", area: "routine" }),
+    tool("add_habit", { name: "Spaziergang nach dem Mittagessen", area: "bewegung", per_week: 5 }),
+    tool("add_habit", { name: "Training", area: "training", per_week: 3, auto: "training" }),
+  ]];
+  await telegram({ text: "Ich will abends lesen und mittags spazieren" });
+  const habits = rows("SELECT id, name, area, per_week, auto FROM habits ORDER BY id");
+  assert.deepEqual(habits.map((h) => [h.name, h.area, h.per_week, h.auto]), [["10 Minuten lesen vor dem Schlafen", "routine", 7, null], ["Spaziergang nach dem Mittagessen", "bewegung", 5, null], ["Training", "training", 3, "training"]]);
+  const [lesen, spazieren, training] = habits.map((h) => h.id);
+
+  claudeQueue = [[text("Abgehakt."), tool("log_habit", { id: lesen, done: true })]];
+  await telegram({ text: "Hab gelesen" });
+  claudeQueue = [[text("Stand?")]];
+  await telegram({ text: "Wie stehe ich?" });
+  const sys = claudeRequests.at(-1).system;
+  assert.ok(sys.includes(`- ${lesen} | 10 Minuten lesen vor dem Schlafen | Routinen | von Hand | erledigt | 1 von 7 | 1 von 7 | 1 Tage`));
+  assert.ok(sys.includes(`- ${spazieren} | Spaziergang nach dem Mittagessen | Alltagsbewegung | von Hand | offen | 0 von 7 | 0 von 5 | 0 Tage`));
+  // Das Training von heute (weiter oben eingetragen) hakt die automatische Gewohnheit ab
+  assert.ok(sys.includes(`- ${training} | Training | Training | automatisch (training) | erledigt`));
+
+  // Automatische Gewohnheiten lassen sich nicht von Hand abhaken
+  claudeQueue = [[text("Trage ein."), tool("log_habit", { id: training, done: false })], [text("Das Training hakt sich von selbst ab.")]];
+  await telegram({ text: "Mach Training weg" });
+  assert.match(claudeRequests.at(-1).messages.at(-1).content[0].content, /wird automatisch aus deinen Daten abgehakt/);
+
+  claudeQueue = [[text("Archiviert."), tool("archive_habit", { id: spazieren })]];
+  await telegram({ text: "Spazieren brauche ich nicht mehr" });
+  assert.equal(row("SELECT archived FROM habits WHERE id = ?", spazieren).archived, 1);
+  assert.equal((await habitStatus(env.DB, today, mondayOf(today, berlinNow().weekday))).length, 2);
+});
+
+await test("Gewohnheiten: Serie, Wochenzähler und automatische Arten rechnen richtig", async () => {
+  await withFreshCoach(async () => {
+    const db = env.DB;
+    const run = (sql, ...a) => db.db.prepare(sql).run(...a);
+    const profile = { ...DEFAULT_PROFILE, goal_type: "abnehmen", kcal_target: 2000, protein_target_g: 150 };
+    const day = "2027-03-17"; // Mittwoch
+    const ids = {};
+    for (const [key, h] of Object.entries({
+      manuell: { name: "Lesen", area: "routine" },
+      schlaf: { name: "7 Stunden schlafen", area: "schlaf", auto: "schlaf" },
+      schritte: { name: "9000 Schritte", area: "bewegung", auto: "schritte", auto_target: 9000 },
+      protein: { name: "Protein", area: "ernaehrung", auto: "protein" },
+      kalorien: { name: "Kalorien", area: "ernaehrung", auto: "kalorien" },
+      training: { name: "Training", area: "training", auto: "training", per_week: 3 },
+    })) ids[key] = (await addHabit(db, h, "2027-03-01")).id;
+
+    // Von Hand: Mo, Di erledigt, heute (Mi) noch offen -> Serie 2 bis gestern
+    await setHabitLog(db, ids.manuell, "2027-03-15", true);
+    await setHabitLog(db, ids.manuell, "2027-03-16", true);
+    await setHabitLog(db, ids.manuell, "2027-03-13", true); // Sa der Vorwoche, Lücke am So
+    let st = Object.fromEntries((await habitStatus(db, day, "2027-03-15")).map((h) => [h.id, h]));
+    assert.deepEqual([st[ids.manuell].streak, st[ids.manuell].week, st[ids.manuell].done7, st[ids.manuell].doneToday], [2, 2, 3, false]);
+    await setHabitLog(db, ids.manuell, day, true);
+    st = Object.fromEntries((await habitStatus(db, day, "2027-03-15")).map((h) => [h.id, h]));
+    assert.deepEqual([st[ids.manuell].streak, st[ids.manuell].week], [3, 3]);
+    await setHabitLog(db, ids.manuell, day, false);
+
+    // Automatisch: erst nichts erfüllt
+    await refreshAutoHabits(db, day, profile);
+    st = Object.fromEntries((await habitStatus(db, day, "2027-03-15")).map((h) => [h.id, h]));
+    for (const k of ["schlaf", "schritte", "protein", "kalorien", "training"]) assert.equal(st[ids[k]].doneToday, false, k);
+
+    // Daten kommen dazu
+    run("INSERT INTO sleep (day, hours, quality, ts) VALUES (?, 7.4, 4, 'x')", day);
+    run("INSERT INTO wearable_days (day, source, steps, ts) VALUES (?, 'oura', 9500, 'x')", day);
+    run("INSERT INTO meals (ts, day, time, description, kcal, protein_g) VALUES ('a', ?, '12:00', 'x', 1900, 155)", day);
+    run("INSERT INTO workouts (ts, day, title, exercises) VALUES ('a', ?, 'A', '[]')", day);
+    await refreshAutoHabits(db, day, profile);
+    st = Object.fromEntries((await habitStatus(db, day, "2027-03-15")).map((h) => [h.id, h]));
+    for (const k of ["schlaf", "schritte", "protein", "kalorien", "training"]) assert.equal(st[ids[k]].doneToday, true, k);
+
+    // Daten ändern sich: Haken verschwinden wieder (Abnehmen: 2300 kcal sind über dem Ziel)
+    run("UPDATE meals SET kcal = 2300, protein_g = 90");
+    run("UPDATE wearable_days SET steps = 4000");
+    await refreshAutoHabits(db, day, profile);
+    st = Object.fromEntries((await habitStatus(db, day, "2027-03-15")).map((h) => [h.id, h]));
+    assert.deepEqual([st[ids.kalorien].doneToday, st[ids.protein].doneToday, st[ids.schritte].doneToday, st[ids.schlaf].doneToday], [false, false, false, true]);
+    // Zunehmen: 2300 von 2000 ist erfüllt
+    await refreshAutoHabits(db, day, { ...profile, goal_type: "zunehmen" });
+    st = Object.fromEntries((await habitStatus(db, day, "2027-03-15")).map((h) => [h.id, h]));
+    assert.equal(st[ids.kalorien].doneToday, true);
+
+    // Höchstens 12 aktive Gewohnheiten
+    for (let i = 0; i < 6; i++) assert.equal((await addHabit(db, { name: `Extra ${i}`, area: "eigenes" }, day)).ok, true);
+    const tooMany = await addHabit(db, { name: "Noch eine", area: "eigenes" }, day);
+    assert.equal(tooMany.ok, false);
+    assert.match(tooMany.error, /12 aktive Gewohnheiten/);
+    // Unbekannter Bereich landet bei "Eigenes"
+    run("UPDATE habits SET archived = 1 WHERE name LIKE 'Extra%'");
+    const odd = await addHabit(db, { name: "Kalt duschen", area: "gibtsnicht", per_week: 99 }, day);
+    assert.deepEqual({ ...db.db.prepare("SELECT area, per_week FROM habits WHERE id = ?").get(odd.id) }, { area: "eigenes", per_week: 7 });
+  });
+});
+
+await test("Abhaken aus der App: nur mit Schlüssel, nur von Hand, nur für die letzten Tage", async () => {
+  const lesen = row("SELECT id FROM habits WHERE name LIKE '10 Minuten lesen%'").id;
+  const training = row("SELECT id FROM habits WHERE auto = 'training'").id;
+  const key = await dashboardKey(env);
+  const post = (body, k = key) => worker.fetch(new Request(`https://coach.example.workers.dev/api/habit?k=${k}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), env, ctx);
+
+  assert.equal((await post({ id: lesen, day: today, done: false }, "falsch")).status, 403);
+  let res = await (await post({ id: lesen, day: today, done: false })).json();
+  assert.deepEqual([res.ok, res.habit.doneToday, res.habit.streak, res.doneToday, res.total], [true, false, 0, 1, 2]);
+  res = await (await post({ id: lesen, day: today, done: true })).json();
+  assert.deepEqual([res.ok, res.habit.doneToday, res.habit.week >= 1, res.doneToday], [true, true, true, 2]);
+  assert.equal(row("SELECT source FROM habit_logs WHERE habit_id = ? AND day = ?", lesen, today).source, "manuell");
+
+  const auto = await post({ id: training, day: today, done: false });
+  assert.equal(auto.status, 400);
+  assert.match((await auto.json()).error, /automatisch/);
+  assert.equal((await post({ id: lesen, day: addDays(today, 1), done: true })).status, 400, "kein Abhaken in der Zukunft");
+  assert.equal((await post({ id: lesen, day: addDays(today, -10), done: true })).status, 400, "kein Abhaken weit zurück");
+  assert.equal((await post({ id: 99999, day: today, done: true })).status, 400);
+});
+
+await test("Erinnerungen: anlegen, fällige stehen im Kontext, erledigen", async () => {
+  claudeQueue = [[text("Ich erinnere dich."), tool("add_reminder", { day: today, text: "Zahnarzt-Termin ausmachen" }), tool("add_reminder", { day: addDays(today, 30), text: "Blutwerte abholen" }), tool("add_reminder", { day: "bald", text: "ungültig" })], [text("Für die dritte brauche ich ein Datum.")]];
+  await telegram({ text: "Erinner mich an den Zahnarzt" });
+  assert.match(claudeRequests.at(-1).messages.at(-1).content[2].content, /day \(JJJJ-MM-TT\) und text nötig/);
+  assert.equal(rows("SELECT id FROM reminders").length, 2, "ungültiges Datum wird nicht gespeichert");
+  const id = row("SELECT id FROM reminders WHERE text LIKE 'Zahnarzt%'").id;
+  claudeQueue = [[text("Hast du den Termin gemacht?")]];
+  await telegram({ text: "Was steht an?" });
+  assert.ok(claudeRequests.at(-1).system.includes(`- ${id} | ${today} (FÄLLIG) | Zahnarzt-Termin ausmachen`));
+  assert.match(claudeRequests.at(-1).system, /Blutwerte abholen/);
+  claudeQueue = [[text("Erledigt."), tool("complete_reminder", { id })]];
+  await telegram({ text: "Termin ist gemacht" });
+  assert.equal(row("SELECT done FROM reminders WHERE id = ?", id).done, 1);
+});
+
+console.log("Oura");
+
+await test("Oura-Daten: mehrere Antworten werden zu einem Tagesdatensatz", async () => {
+  const days = mergeOuraDays({
+    sleeps: [
+      { day: "2027-03-17", type: "long_sleep", total_sleep_duration: 27000, average_hrv: 62, lowest_heart_rate: 48 },
+      { day: "2027-03-17", type: "late_nap", total_sleep_duration: 30000, average_hrv: 1, lowest_heart_rate: 1 }, // Nickerchen zählt nicht
+      { day: "2027-03-17", type: "long_sleep", total_sleep_duration: 3600, average_hrv: 2, lowest_heart_rate: 2 }, // kürzerer Abschnitt zählt nicht
+      { day: "2027-03-16", type: "long_sleep", total_sleep_duration: 21600 },
+    ],
+    dailySleep: [{ day: "2027-03-17", score: 82 }],
+    readiness: [{ day: "2027-03-17", score: 74 }],
+    activity: [{ day: "2027-03-17", steps: 8421, active_calories: 512 }, { day: "2027-03-15", steps: 3000 }],
+    stress: [{ day: "2027-03-17", day_summary: "restored" }],
+  });
+  assert.deepEqual(days.map((d) => d.day), ["2027-03-15", "2027-03-16", "2027-03-17"]);
+  assert.deepEqual(days[2], { day: "2027-03-17", sleep_hours: 7.5, sleep_score: 82, readiness: 74, hrv: 62, resting_hr: 48, steps: 8421, active_kcal: 512, stress: "restored" });
+  assert.deepEqual([days[1].sleep_hours, days[1].sleep_score, days[0].steps, days[0].sleep_hours], [6, null, 3000, null]);
+  assert.deepEqual(mergeOuraDays({}), []);
+  assert.deepEqual([scoreToQuality(90), scoreToQuality(80), scoreToQuality(70), scoreToQuality(60), scoreToQuality(40), scoreToQuality(null)], [5, 4, 3, 2, 1, null]);
+});
+
+await test("Oura verbinden: ohne Freischaltung kommt die Anleitung, mit Freischaltung der Button", async () => {
+  await telegram({ text: "/verbinden" });
+  assert.match(sent[0].text, /noch nicht freigeschaltet/);
+  assert.match(sent[0].text, /https:\/\/coach\.example\.workers\.dev\/connect\/oura\/callback/);
+  assert.match(sent[0].text, /OURA_CLIENT_ID und OURA_CLIENT_SECRET/);
+  // Auch der Coach erklärt die Einrichtung, statt einen toten Button zu schicken
+  claudeQueue = [[tool("send_connect_button", { provider: "oura" })], [text("Dafür ist einmalig eine Freigabe bei Oura nötig. Schritt 1: ...")]];
+  await telegram({ text: "Ich habe einen Oura Ring" });
+  assert.match(claudeRequests.at(-1).messages.at(-1).content[0].content, /noch nicht freigeschaltet.*Redirect-URI/s);
+  assert.equal(sent.length, 2);
+  const noCfg = await worker.fetch(new Request(`https://coach.example.workers.dev/connect/oura?k=${await dashboardKey(env)}`), env, ctx);
+  assert.equal(noCfg.status, 400);
+
+  env.OURA_CLIENT_ID = "oura-id";
+  env.OURA_CLIENT_SECRET = "oura-secret";
+  sent.length = 0;
+  await telegram({ text: "/verbinden" });
+  const link = sent[0].reply_markup.inline_keyboard[0][0];
+  assert.equal(link.text, "Oura verbinden");
+  assert.equal(link.url, `https://coach.example.workers.dev/connect/oura?k=${await dashboardKey(env)}`);
+  // Über den Coach: Antwort plus Button als eigene Nachricht
+  sent.length = 0;
+  claudeQueue = [[text("Alles klar, hier kannst du deinen Ring verbinden."), tool("send_connect_button", { provider: "oura" })]];
+  await telegram({ text: "Verbinde meinen Oura Ring" });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].reply_markup, undefined);
+  assert.equal(sent[1].reply_markup.inline_keyboard[0][0].url, link.url);
+  // Whoop gibt es noch nicht: ehrliche Auskunft
+  claudeQueue = [[tool("send_connect_button", { provider: "whoop" })], [text("Whoop kann ich noch nicht anbinden.")]];
+  await telegram({ text: "Und Whoop?" });
+  assert.match(claudeRequests.at(-1).messages.at(-1).content[0].content, /Whoop-Anbindung gibt es noch nicht/);
+});
+
+await test("Oura verbinden: Weiterleitung, Rückkehr, Abgleich und Meldung in Telegram", async () => {
+  const key = await dashboardKey(env);
+  assert.equal((await worker.fetch(new Request("https://coach.example.workers.dev/connect/oura?k=falsch"), env, ctx)).status, 403);
+  const start = await worker.fetch(new Request(`https://coach.example.workers.dev/connect/oura?k=${key}`), env, ctx);
+  assert.equal(start.status, 302);
+  const to = new URL(start.headers.get("location"));
+  assert.equal(to.origin + to.pathname, "https://cloud.ouraring.com/oauth/authorize");
+  assert.deepEqual([to.searchParams.get("response_type"), to.searchParams.get("client_id"), to.searchParams.get("redirect_uri"), to.searchParams.get("scope")], ["code", "oura-id", "https://coach.example.workers.dev/connect/oura/callback", "daily personal"]);
+  const state = to.searchParams.get("state");
+  assert.match(state, /^[0-9a-f]{48}$/);
+
+  const back = (q) => worker.fetch(new Request(`https://coach.example.workers.dev/connect/oura/callback?${q}`), env, ctx);
+  // Falscher Zufallswert, abgelehnter Zugriff, falscher Code
+  let res = await back(`code=guter-code&state=${"0".repeat(48)}`);
+  assert.equal(res.status, 400);
+  assert.match(await res.text(), /abgelaufen/);
+  assert.equal(row("SELECT value FROM kv WHERE key='oura_tokens'"), undefined);
+  res = await back(`error=access_denied&state=${state}`);
+  assert.match(await res.text(), /nicht erlaubt/);
+  res = await back(`code=falscher-code&state=${state}`);
+  assert.equal(res.status, 500);
+  // Der Zufallswert gilt nur einmal: neu starten
+  const again = new URL((await worker.fetch(new Request(`https://coach.example.workers.dev/connect/oura?k=${key}`), env, ctx)).headers.get("location")).searchParams.get("state");
+
+  ouraData = {
+    sleep: [{ day: today, type: "long_sleep", total_sleep_duration: 6.5 * 3600, average_hrv: 58, lowest_heart_rate: 51 }],
+    daily_sleep: [{ day: today, score: 71 }],
+    daily_readiness: [{ day: today, score: 66 }],
+    daily_activity: [{ day: today, steps: 6400, active_calories: 380 }],
+    daily_stress: "fehler", // eine Datenart ohne Freigabe darf den Rest nicht aufhalten
+  };
+  ouraCalls.length = 0;
+  sent.length = 0;
+  res = await back(`code=guter-code&state=${again}`);
+  assert.equal(res.status, 200);
+  assert.match(await res.text(), /Oura ist verbunden/);
+  const tokens = JSON.parse(row("SELECT value FROM kv WHERE key='oura_tokens'").value);
+  assert.deepEqual([tokens.access_token, tokens.refresh_token], [`access-${ouraTokenCount}`, `refresh-${ouraTokenCount}`]);
+  const exchange = new URLSearchParams(ouraCalls[0].init.body);
+  assert.deepEqual([exchange.get("grant_type"), exchange.get("redirect_uri")], ["authorization_code", "https://coach.example.workers.dev/connect/oura/callback"]);
+  assert.equal(ouraCalls.length, 6, "Tausch plus fünf Datenarten");
+  assert.ok(ouraCalls[1].url.endsWith(`start_date=${addDays(today, -3)}&end_date=${addDays(today, 1)}`));
+  assert.deepEqual({ ...row("SELECT sleep_hours, sleep_score, readiness, hrv, resting_hr, steps, stress FROM wearable_days WHERE day = ?", today) }, { sleep_hours: 6.5, sleep_score: 71, readiness: 66, hrv: 58, resting_hr: 51, steps: 6400, stress: null });
+  // Der Schlaf von Oura ersetzt den von Hand eingetragenen Wert
+  assert.deepEqual({ ...row("SELECT hours, quality, note FROM sleep WHERE day = ?", today) }, { hours: 6.5, quality: 3, note: "Oura" });
+  assert.match(sent[0].text, /Dein Oura Ring ist verbunden/);
+  // Der Zufallswert ist verbraucht
+  assert.equal((await back(`code=guter-code&state=${again}`)).status, 400);
+
+  // Der Coach sieht die Werte
+  claudeQueue = [[text("Erholung 66 nach 6,5 Stunden: heute etwas leichter trainieren.")]];
+  await telegram({ text: "Wie war meine Nacht?" });
+  const sys = claudeRequests.at(-1).system;
+  assert.match(sys, /WEARABLE: Oura Ring verbunden/);
+  assert.ok(sys.includes(`- ${today} | 6,5 | 71 | 66 | 58 | 51 | 6400 | ?`));
+});
+
+await test("Oura: Abgleich höchstens alle 30 Minuten, Schlüssel werden rechtzeitig und nur einmal erneuert", async () => {
+  ouraCalls.length = 0;
+  const t0 = new Date("2027-04-05T06:00:00Z");
+  assert.deepEqual(await syncOura(env, t0), { ok: true, days: 1 });
+  assert.equal(ouraCalls.length, 5, "gültiger Schlüssel: kein Erneuern, nur Daten");
+  assert.deepEqual(await syncOura(env, new Date("2027-04-05T06:10:00Z")), { ok: true, skipped: true });
+  assert.equal(ouraCalls.length, 5);
+
+  // Der Schlüssel läuft bald ab: erneuern, den neuen Erneuerungsschlüssel speichern
+  const before = ouraTokenCount;
+  const tokens = JSON.parse(row("SELECT value FROM kv WHERE key='oura_tokens'").value);
+  env.DB.db.prepare("UPDATE kv SET value = ? WHERE key='oura_tokens'").run(JSON.stringify({ ...tokens, expires_at: Date.now() + 3600 * 1000 }));
+  ouraCalls.length = 0;
+  await syncOura(env, new Date("2027-04-05T07:00:00Z"));
+  assert.equal(new URLSearchParams(ouraCalls[0].init.body).get("grant_type"), "refresh_token");
+  assert.equal(ouraTokenCount, before + 1);
+  assert.equal(JSON.parse(row("SELECT value FROM kv WHERE key='oura_tokens'").value).refresh_token, `refresh-${ouraTokenCount}`);
+
+  // Trennen: danach kein Abgleich mehr, die Werte bleiben
+  sent.length = 0;
+  await telegram({ text: "/trennen" });
+  assert.match(sent[0].text, /getrennt/);
+  assert.deepEqual(await syncOura(env, new Date("2027-04-05T09:00:00Z"), { force: true }), { ok: false, reason: "nicht verbunden" });
+  assert.ok(row("SELECT day FROM wearable_days LIMIT 1"));
+  // Wieder verbinden für die folgenden Tests
+  env.DB.db.prepare("UPDATE kv SET value = ? WHERE key='oura_tokens'").run(JSON.stringify({ access_token: `access-${ouraTokenCount}`, refresh_token: `refresh-${ouraTokenCount}`, expires_at: Date.now() + 20 * 24 * 3600 * 1000 }));
+});
+
 console.log("Dashboard");
 
 await test("Dashboard: ohne oder mit falschem Schlüssel kein Zugriff", async () => {
@@ -713,7 +1045,7 @@ await test("Dashboard: mit richtigem Schlüssel kommt die Seite mit den echten D
   assert.match(html, /Hip Thrust/, "aktueller Trainingsplan");
   assert.match(html, /Ganzkörper A/);
   // Premium-Bausteine
-  assert.match(html, /7,5 h, erholt/, "Schlaf der letzten Nacht");
+  assert.match(html, /6,5 h, geht so/, "Schlaf der letzten Nacht (kommt inzwischen von Oura)");
   assert.match(html, /Schlaf in Stunden, letzte 14 Nächte/);
   assert.match(html, /<strong>92 cm<\/strong><br>\+1 cm seit 01\.12\./, "Brust: neuester Wert und Veränderung");
   assert.match(html, /<strong>53 cm<\/strong><br>erster Wert/, "Oberschenkel hat erst einen Wert");
@@ -721,6 +1053,51 @@ await test("Dashboard: mit richtigem Schlüssel kommt die Seite mit den echten D
   assert.match(html, /Wenn ich nach der Arbeit keine Lust aufs Gym habe, dann mache ich die 20-Minuten-Version\./);
   assert.match(html, /Trainingsblock 2, Woche 1 von 5/);
   assert.doesNotMatch(html, /NaN|Infinity|undefined/);
+  // App: Bereiche, Gewohnheiten zum Abhaken, Wearable-Werte, Home-Bildschirm
+  for (const t of ["heute", "gewohnheiten", "verlauf", "plaene"]) assert.ok(html.includes(`id="tab-${t}"`) && html.includes(`data-tab="${t}"`), t);
+  const lesen = row("SELECT id FROM habits WHERE name LIKE '10 Minuten lesen%'").id;
+  assert.ok(html.includes(`data-habit="${lesen}" data-day="${today}" aria-pressed="true"`), "erledigte Gewohnheit ist als gedrückt markiert");
+  assert.match(html, /class="check auto on" role="img" aria-label="Training: erledigt \(automatisch\)"/);
+  assert.match(html, /Gewohnheiten heute <span class="count" id="habit-count">2 von 2<\/span>/);
+  assert.match(html, /<span class="what">Erholung<\/span><span class="num">66 von 100, HRV 58 ms, Ruhepuls 51/);
+  assert.match(html, /<span class="what">Schritte<\/span><span class="num">6\.400/);
+  assert.match(html, /Blutwerte abholen/);
+  assert.ok(html.includes(`<link rel="manifest" href="/app.webmanifest?k=${key}">`));
+  assert.match(html, /apple-mobile-web-app-capable/);
+  assert.ok(html.includes(`var KEY = "${key}"`));
+});
+
+await test("App: Kennung für den Home-Bildschirm und Icons", async () => {
+  const key = await dashboardKey(env);
+  assert.equal((await worker.fetch(new Request("https://coach.example.workers.dev/app.webmanifest?k=falsch"), env, ctx)).status, 403);
+  const m = await (await worker.fetch(new Request(`https://coach.example.workers.dev/app.webmanifest?k=${key}`), env, ctx)).json();
+  assert.deepEqual([m.display, m.start_url, m.icons.length], ["standalone", `/app?k=${key}`, 2]);
+  for (const [path, size] of [["/apple-touch-icon.png", 180], ["/icon-192.png", 192], ["/icon-512.png", 512]]) {
+    const res = await worker.fetch(new Request(`https://coach.example.workers.dev${path}`), env, ctx);
+    assert.equal(res.headers.get("content-type"), "image/png");
+    const png = new Uint8Array(await res.arrayBuffer());
+    assert.deepEqual([...png.slice(0, 4)], [0x89, 0x50, 0x4e, 0x47], "echte PNG-Datei");
+    assert.equal(new DataView(png.buffer).getUint32(16), size, `${path} ist ${size} px breit`);
+  }
+  // Die App ist unter /app und weiterhin unter /dashboard erreichbar
+  for (const path of ["/app", "/dashboard"]) assert.equal((await worker.fetch(new Request(`https://coach.example.workers.dev${path}?k=${key}`), env, ctx)).status, 200);
+  assert.equal((await worker.fetch(new Request("https://coach.example.workers.dev/app"), env, ctx)).status, 403);
+});
+
+await test("App: Namen von Gewohnheiten und Erinnerungen werden entschärft, Schritte-Diagramm nur mit Daten", async () => {
+  await withFreshCoach(async () => {
+    await addHabit(env.DB, { name: '<img src=x onerror=alert(1)>', area: "eigenes" }, "2027-03-01");
+    env.DB.db.prepare("INSERT INTO reminders (day, text, done, ts) VALUES ('2027-03-01', '<script>x</script>', 0, 'x')").run();
+    const html = renderDashboard(await loadDashboardData(env.DB, new Date("2027-03-16T19:00:00Z")), "abc");
+    assert.ok(!html.includes("<img src=x") && !html.includes("<script>x</script>"));
+    assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt;"));
+    assert.doesNotMatch(html, /Schritte pro Tag/);
+    assert.doesNotMatch(html, /NaN|Infinity|undefined/);
+  });
+  assert.equal(stepsChart([{ day: "2027-03-01", steps: null }], 8000), "");
+  const chart = stepsChart(Array.from({ length: 14 }, (_, i) => ({ day: addDays("2027-03-01", i), steps: i % 4 ? 5000 + i * 400 : null, readiness: 70 })), 8000);
+  assert.match(chart, /Ziel<tspan[^>]*>8\.000/);
+  assert.doesNotMatch(chart, /NaN|Infinity|undefined/);
 });
 
 await test("Dashboard: Schlafdiagramm und Kraftverlauf", async () => {
@@ -785,10 +1162,12 @@ await test("Dashboard-Button: steht im Menü und öffnet den geschützten Link",
   const rows = sent[0].reply_markup.keyboard;
   const button = rows.at(-1)[0];
   assert.equal(button.text, MENU.dashboard);
-  assert.equal(button.web_app.url, `https://coach.example.workers.dev/dashboard?k=${await dashboardKey(env)}`);
+  assert.equal(button.web_app.url, `https://coach.example.workers.dev/app?k=${await dashboardKey(env)}`);
   assert.equal(JSON.parse(row("SELECT value FROM kv WHERE key='dashboard_url'").value), button.web_app.url);
-  await telegram({ text: "/dashboard" });
+  await telegram({ text: "/app" });
   assert.ok(sent[1].text.includes(button.web_app.url));
+  assert.match(sent[1].text, /Zum Home-Bildschirm/);
+  assert.equal(JSON.parse(row("SELECT value FROM kv WHERE key='base_url'").value), "https://coach.example.workers.dev");
 });
 
 await test("Lehnt Telegram die Tastatur ab, kommt die Nachricht trotzdem an", async () => {
@@ -806,6 +1185,63 @@ await test("Lehnt Telegram die Tastatur ab, kommt die Nachricht trotzdem an", as
   assert.equal(rejected, 1);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].reply_markup, undefined);
+});
+
+console.log("Grenzen von Cloudflare");
+
+// Im Gratis-Plan sind pro Durchlauf höchstens 50 Aufrufe nach außen erlaubt
+// (Datenbank, Telegram, Claude und Oura zusammen). Hier wird gezählt.
+const innerFetch = globalThis.fetch;
+const netCalls = { n: 0 };
+globalThis.fetch = (url, init) => {
+  netCalls.n++;
+  return innerFetch(url, init);
+};
+async function countCalls(fn) {
+  dbCalls.n = 0;
+  netCalls.n = 0;
+  await fn();
+  return { db: dbCalls.n, net: netCalls.n, total: dbCalls.n + netCalls.n };
+}
+const LIMIT = 50;
+const BUDGET = 38; // Sicherheitsabstand zur Grenze
+
+await test("Aufrufe pro Durchlauf bleiben deutlich unter der Grenze des Gratis-Plans", async () => {
+  const report = {};
+  claudeQueue = [[text("Eingetragen: 600 kcal."), tool("log_meal", { description: "Nudeln", kcal: 600, protein_g: 25 }), tool("suggest_buttons", { labels: ["Danke", "Was noch?"] })]];
+  report["Nachricht mit Eintrag"] = await countCalls(() => telegram({ text: "Nudeln gegessen" }));
+
+  const recipeId = row("SELECT id FROM recipes LIMIT 1").id;
+  claudeQueue = [[tool("get_recipe", { id: recipeId }), tool("calculate_targets", { weight_kg: 63, age: 23, activity_level: "sitzend" })], [text("Hier ist alles."), tool("log_weight", { kg: 63 }), tool("add_note", { text: "Test" })]];
+  report["Nachricht mit zwei Runden"] = await countCalls(() => telegram({ text: "Rezept und Ziele bitte" }));
+
+  claudeQueue = [[text("Reis mit Hähnchen, 700 kcal."), tool("log_meal", { description: "Reis mit Hähnchen", kcal: 700, protein_g: 45 })]];
+  report["Foto"] = await countCalls(() => telegram({ photo: [{ file_id: "m", width: 800, height: 600 }] }));
+
+  claudeQueue = [[text("Plan steht."), tool("set_plan", { kind: "nutrition", text: "3 Mahlzeiten, 2 Shakes" }), tool("add_habit", { name: "Wasser nach dem Aufstehen", area: "routine" })]];
+  report["Plan speichern"] = await countCalls(() => telegram({ text: "Mach den Plan" }));
+
+  report["Status-Befehl"] = await countCalls(() => telegram({ text: "/status" }));
+
+  const key = await dashboardKey(env);
+  report["App laden"] = await countCalls(() => worker.fetch(new Request(`https://coach.example.workers.dev/app?k=${key}`), env, ctx));
+
+  // Zeitauslöser mit Oura-Abgleich und Check-in (Do 11.03.2027, 20:00)
+  ouraData = { sleep: [{ day: "2027-03-11", type: "long_sleep", total_sleep_duration: 7 * 3600 }], daily_activity: [{ day: "2027-03-11", steps: 9000 }, { day: "2027-03-10", steps: 7000 }] };
+  claudeQueue = [[text("Stand heute."), tool("suggest_buttons", { labels: ["Ok", "Später"] })]];
+  let fired;
+  report["Zeitauslöser mit Check-in und Oura"] = await countCalls(async () => { fired = await runCheckins(env, new Date("2027-03-11T19:00:00Z")); });
+  assert.equal(fired, "evening");
+  report["Zeitauslöser ohne Check-in"] = await countCalls(async () => { await runCheckins(env, new Date("2027-03-11T19:15:00Z")); });
+
+  for (const [name, c] of Object.entries(report)) {
+    console.log(`        ${name}: ${c.total} Aufrufe (Datenbank ${c.db}, Netz ${c.net})`);
+    assert.ok(c.total <= BUDGET, `${name}: ${c.total} Aufrufe, erlaubt sind ${BUDGET} (Grenze ${LIMIT})`);
+  }
+  // Aufräumen für die folgenden Tests
+  env.DB.db.prepare("DELETE FROM meals WHERE description IN ('Nudeln', 'Reis mit Hähnchen')").run();
+  env.DB.db.prepare("UPDATE habits SET archived = 1 WHERE name = 'Wasser nach dem Aufstehen'").run();
+  env.DB.db.prepare("DELETE FROM weights WHERE kg = 63").run();
 });
 
 console.log("Check-ins");
@@ -907,7 +1343,9 @@ await test("Wochen-Check: fragt erst das Befinden ab, mit Befinden kommt die Aus
   assert.match(claudeRequests.at(-1).system, /2027-01-25 \| 4 \| 3 \| 4 \| 3 \| 4/);
 });
 
-await test("Morgens wird nach dem Schlaf gefragt, solange er für heute fehlt", async () => {
+await test("Morgens wird nach dem Schlaf gefragt, solange er für heute fehlt (ohne Wearable)", async () => {
+  const savedTokens = row("SELECT value FROM kv WHERE key='oura_tokens'").value;
+  env.DB.db.prepare("UPDATE kv SET value = 'null' WHERE key='oura_tokens'").run();
   claudeQueue = [[text("Guten Morgen. Wie lange hast du geschlafen?"), tool("suggest_buttons", { labels: ["Unter 6 h", "6 bis 7 h", "7 bis 8 h", "Über 8 h"] })]];
   assert.equal(await runCheckins(env, at("2027-02-03T07:00:00Z")), "morning"); // Mi 08:00
   assert.match(lastPrompt(), /Frag am Ende nach dem Schlaf der letzten Nacht/);
@@ -916,6 +1354,7 @@ await test("Morgens wird nach dem Schlaf gefragt, solange er für heute fehlt", 
   claudeQueue = [[text("Guten Morgen.")]];
   assert.equal(await runCheckins(env, at("2027-02-04T07:00:00Z")), "morning");
   assert.doesNotMatch(lastPrompt(), /Schlaf der letzten Nacht/);
+  env.DB.db.prepare("UPDATE kv SET value = ? WHERE key='oura_tokens'").run(savedTokens);
 });
 
 await test("Abend-Erinnerung nur bei zu wenig Schlaf und bekannter Schlafenszeit", async () => {
@@ -940,6 +1379,36 @@ await test("Abend-Erinnerung nur bei zu wenig Schlaf und bekannter Schlafenszeit
   claudeQueue = [[text("Letzter Anstoß: Shake.")]];
   assert.equal(await runCheckins(env, at("2027-02-23T21:15:00Z")), "late_push");
   assert.equal(await runCheckins(env, at("2027-02-23T21:30:00Z")), null);
+});
+
+await test("Mit Wearable: morgens keine Schlaf-Frage, abends offene Gewohnheiten, fällige Erinnerungen", async () => {
+  // Di 02.03.2027. Oura ist verbunden, die Nacht ist noch nicht synchronisiert.
+  ouraData = {};
+  env.DB.db.prepare("INSERT INTO reminders (day, text, done, ts) VALUES ('2027-03-02', 'Hautarzt anrufen', 0, 'x')").run();
+  claudeQueue = [[text("Guten Morgen. Öffne kurz die Oura-App.")]];
+  assert.equal(await runCheckins(env, at("2027-03-02T07:00:00Z")), "morning");
+  assert.match(lastPrompt(), /Bitte ihn, kurz die Oura-App zu öffnen/);
+  assert.doesNotMatch(lastPrompt(), /Dauer mit den Buttons/);
+  // Die ältere offene Erinnerung (Blutwerte) ist inzwischen ebenfalls fällig.
+  assert.match(lastPrompt(), /Heute fällige Erinnerungen, sprich sie an: Blutwerte abholen; Hautarzt anrufen\./);
+
+  // Mi 03.03.: Oura liefert die Nacht, der Abgleich läuft mit dem Check-in
+  ouraData = { sleep: [{ day: "2027-03-03", type: "long_sleep", total_sleep_duration: 8 * 3600, average_hrv: 70, lowest_heart_rate: 47 }], daily_sleep: [{ day: "2027-03-03", score: 88 }], daily_readiness: [{ day: "2027-03-03", score: 84 }] };
+  claudeQueue = [[text("8 Stunden, Erholung 84: guter Tag für ein starkes Training.")]];
+  assert.equal(await runCheckins(env, at("2027-03-03T07:00:00Z")), "morning");
+  assert.match(lastPrompt(), /Werte der Nacht vom Wearable liegen vor/);
+  assert.ok(claudeRequests.at(-1).system.includes("- 2027-03-03 | 8 | 88 | 84 | 70 | 47 | ? | ?"));
+  assert.deepEqual({ ...row("SELECT hours, quality FROM sleep WHERE day = '2027-03-03'") }, { hours: 8, quality: 5 });
+
+  // Abends: die von Hand geführte Gewohnheit ist offen
+  claudeQueue = [[text("Stand: 0 von 3200. Lesen ist noch offen.")]];
+  assert.equal(await runCheckins(env, at("2027-03-03T19:00:00Z")), "evening");
+  assert.match(lastPrompt(), /noch offen: 10 Minuten lesen vor dem Schlafen\. Erinnere kurz daran/);
+  const lesen = row("SELECT id FROM habits WHERE name LIKE '10 Minuten lesen%'").id;
+  await setHabitLog(env.DB, lesen, "2027-03-04", true);
+  claudeQueue = [[text("Alles erledigt.")]];
+  assert.equal(await runCheckins(env, at("2027-03-04T19:00:00Z")), "evening");
+  assert.match(lastPrompt(), /Alle Gewohnheiten für heute sind erledigt/);
 });
 
 await test("Ohne abgeschlossenes Onboarding kommt nur die Erinnerung daran", async () => {

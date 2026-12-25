@@ -14,10 +14,12 @@ So arbeitest du mit mir:
 - Programmiere nichts neu. Wir nutzen nur die fertige Vorlage.
 
 Das bekomme ich am Ende:
-- Einen Coach in Telegram, der mein Ziel kennt (zunehmen, abnehmen oder halten) und mir Trainings- und Ernährungsplan erstellt
+- Einen Coach in Telegram für einen gesünderen Lebensstil, der mein Ziel kennt (zunehmen, abnehmen oder halten) und mir Trainings- und Ernährungsplan erstellt
 - Essen tracken per Foto, dazu Gewicht, Training, Schlaf und Körpermaße
+- Gewohnheiten zum Abhaken (auch selbst definierte) und Erinnerungen, zum Beispiel an Vorsorge-Termine
 - Der Coach meldet sich von selbst: morgens, abends, vor dem Training, sonntags mit Wochenauswertung
-- Ein Dashboard mit allen Zahlen und Verläufen
+- Eine eigene App für den Home-Bildschirm mit Tagesstand, Gewohnheiten, Verlauf und Plänen
+- Auf Wunsch die Anbindung meines Oura Rings
 
 Das brauche ich (hilf mir, falls etwas fehlt):
 1. Telegram auf dem Handy
@@ -38,7 +40,9 @@ Die Schritte:
 5. Die Adresse meines Bots finden: Sie steht bei Cloudflare beim neuen Worker und endet auf .workers.dev.
 6. Bot mit Telegram verbinden: Im Browser die Adresse aus Schritt 5 öffnen und hinten /setup?code=MEINCODE anhängen (alles klein geschrieben, mit meinem Code). Dort muss "Fertig" stehen.
 7. In Telegram meinen Bot öffnen und schreiben: /start MEINCODE
-8. Der Coach stellt mir jetzt Fragen zu Ziel, Körper, Gesundheit, Alltag und Essen. Danach erstellt er meine Pläne.
+8. Der Coach stellt mir jetzt Fragen zu Ziel, Körper, Gesundheit, Alltag und Essen. Danach erstellt er meine Pläne und legt mit mir Gewohnheiten an.
+9. App auf den Home-Bildschirm legen: Im Chat /app schreiben, den Link im Browser öffnen (iPhone: Safari), auf Teilen tippen und "Zum Home-Bildschirm" wählen.
+10. Nur falls ich einen Oura Ring habe: Im Chat /verbinden schreiben. Der Coach nennt mir dann die Schritte für die einmalige Freigabe bei Oura (eine Anwendung auf cloud.ouraring.com/oauth/applications anlegen, die genannte Redirect-URI eintragen, OURA_CLIENT_ID und OURA_CLIENT_SECRET bei Cloudflare als Secrets speichern). Führe mich auch dort Schritt für Schritt durch.
 
 Hilfe bei typischen Problemen:
 - Auf der Setup-Seite steht nur "Fitness-Coach läuft.": Die Adresse stimmt nicht genau. Sie muss auf /setup?code=MEINCODE enden.

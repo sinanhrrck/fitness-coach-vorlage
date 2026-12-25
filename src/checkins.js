@@ -2,9 +2,12 @@
 // Cloudflare ruft diese Datei alle 15 Minuten auf. Hier wird entschieden,
 // ob gerade eine Nachricht fällig ist.
 
-import { ensureSchema, getJSON, getProfile, claimOnce, cleanup } from "./db.js";
+import { ensureSchema, getJSON, getProfile, claimOnce, cleanup, withReadBatch } from "./db.js";
 import { runCoach, todayTotals, sleepSummary, blockInfo, bodyCheckStatus, wellbeingThisWeek } from "./coach.js";
 import { sendCoachReply, setDashboardLink } from "./telegram.js";
+import { habitStatus, refreshAutoHabits, openReminders } from "./habits.js";
+import { syncOura, ouraConnected } from "./oura.js";
+import { mondayOf } from "./time.js";
 import { berlinNow, parseTimeToMinutes } from "./time.js";
 
 // ---------------------------------------------------------------
@@ -48,6 +51,12 @@ function buildCheckins(c) {
   const gymAt = parseTimeToMinutes(c.profile.gym_time, 18 * 60) - GYM_REMINDER_MINUTES_BEFORE;
   const target = c.profile.kcal_target || 0;
   const losing = c.profile.goal_type === "abnehmen";
+  const openHabits = c.habits.filter((h) => !h.doneToday && !h.auto);
+  const habitHint = c.habits.length
+    ? openHabits.length
+      ? ` Von seinen Gewohnheiten sind heute noch offen: ${openHabits.map((h) => h.name).join("; ")}. Erinnere kurz daran, er kann sie in der App abhaken.`
+      : " Alle Gewohnheiten für heute sind erledigt: Sag ihm das in einem Satz."
+    : "";
   const bedtime = parseTimeToMinutes(c.profile.bedtime, null);
   const windDownAt = bedtime === null ? 0 : (bedtime - WIND_DOWN_MINUTES_BEFORE + 1440) % 1440;
   const sleepsTooLittle = c.sleep.nights.length >= 3 && c.sleep.avg < SLEEP_MINIMUM_HOURS;
@@ -76,9 +85,15 @@ function buildCheckins(c) {
       type: "morning",
       at: t("morning"),
       due: true,
-      prompt: `Morgen-Check-in: Nenne das Tagesziel (Kalorien und Protein), sag ob heute Training ansteht und um wie viel Uhr, und gib einen konkreten ersten Schritt (Frühstück). Höchstens 4 Sätze.${
-        c.sleep.today ? "" : " Frag am Ende nach dem Schlaf der letzten Nacht: erster Schritt ist die Dauer mit den Buttons."
-      }`,
+      prompt: `Morgen-Check-in: Nenne das Tagesziel (Kalorien und Protein), sag ob heute Training ansteht und um wie viel Uhr, und gib einen konkreten ersten Schritt. Höchstens 5 Sätze.${
+        c.wearable
+          ? c.sleep.today
+            ? " Die Werte der Nacht vom Wearable liegen vor (Block WEARABLE): Ordne Schlaf und Erholung in einem Satz ein und passe den Tag daran an."
+            : " Die Werte der Nacht vom Wearable fehlen noch: Bitte ihn, kurz die Oura-App zu öffnen, damit der Ring synchronisiert. Frag nicht von Hand nach dem Schlaf."
+          : c.sleep.today
+            ? ""
+            : " Frag am Ende nach dem Schlaf der letzten Nacht: erster Schritt ist die Dauer mit den Buttons."
+      }${c.dueReminders.length ? ` Heute fällige Erinnerungen, sprich sie an: ${c.dueReminders.map((r) => r.text).join("; ")}.` : ""}`,
     },
     {
       type: "body_check",
@@ -118,8 +133,8 @@ function buildCheckins(c) {
       at: t("evening"),
       due: true,
       prompt: losing
-        ? "Abend-Check-in: Nenne den Tagesstand (Kalorien und Protein gegen das Ziel) und wie viel für heute noch übrig ist. Fehlt noch Protein, mach einen konkreten Vorschlag. Liegt er über dem Kalorienziel, bleib sachlich: kein Ausgleichen, morgen geht es normal weiter."
-        : "Abend-Check-in: Nenne den Tagesstand (Kalorien und Protein gegen das Ziel) und was noch fehlt. Mach einen konkreten Vorschlag, wie er die Lücke heute noch schließt. Wenn er das Ziel schon erreicht hat, sag es ihm klar.",
+        ? `Abend-Check-in: Nenne den Tagesstand (Kalorien und Protein gegen das Ziel) und wie viel für heute noch übrig ist. Fehlt noch Protein, mach einen konkreten Vorschlag. Liegt er über dem Kalorienziel, bleib sachlich: kein Ausgleichen, morgen geht es normal weiter.${habitHint}`
+        : `Abend-Check-in: Nenne den Tagesstand (Kalorien und Protein gegen das Ziel) und was noch fehlt. Mach einen konkreten Vorschlag, wie er die Lücke heute noch schließt. Wenn er das Ziel schon erreicht hat, sag es ihm klar.${habitHint}`,
     },
     {
       type: "gym_check",
@@ -153,25 +168,31 @@ export async function runCheckins(env, date = new Date()) {
 
   const now = berlinNow(date);
   const profile = await getProfile(db);
-  const totals = await todayTotals(db, now.day);
-  const workoutToday = await db.prepare("SELECT 1 AS x FROM workouts WHERE day = ? LIMIT 1").bind(now.day).first();
-  const weightToday = await db.prepare("SELECT 1 AS x FROM weights WHERE day = ? LIMIT 1").bind(now.day).first();
-  const lastUser = await db.prepare("SELECT ts FROM messages WHERE role = 'user' AND kind = 'chat' ORDER BY id DESC LIMIT 1").first();
-  const hoursSinceUser = lastUser ? (date.getTime() - new Date(lastUser.ts).getTime()) / 3600000 : null;
-
-  const context = {
-    now,
-    profile,
-    totals,
-    workoutToday: Boolean(workoutToday),
-    weightToday: Boolean(weightToday),
-    isTrainingDay: profile.training_days.includes(now.weekday),
-    hoursSinceUser,
-    sleep: await sleepSummary(db, now),
-    block: await blockInfo(db, now),
-    bodyCheck: await bodyCheckStatus(db, now),
-    wellbeingLogged: Boolean(await wellbeingThisWeek(db, now)),
-  };
+  // Wearable abgleichen (intern auf alle 30 Minuten begrenzt). Ein Fehler hier hält die Check-ins nicht auf.
+  await syncOura(env, date).catch((err) => console.error("Oura-Abgleich:", err));
+  await refreshAutoHabits(db, now.day, profile);
+  // Alles, was die Check-ins wissen müssen, in einem einzigen Datenbank-Aufruf.
+  const context = await withReadBatch(db, async (d) => {
+    const workoutToday = await d.prepare("SELECT 1 AS x FROM workouts WHERE day = ? LIMIT 1").bind(now.day).first();
+    const weightToday = await d.prepare("SELECT 1 AS x FROM weights WHERE day = ? LIMIT 1").bind(now.day).first();
+    const lastUser = await d.prepare("SELECT ts FROM messages WHERE role = 'user' AND kind = 'chat' ORDER BY id DESC LIMIT 1").first();
+    return {
+      now,
+      profile,
+      totals: await todayTotals(d, now.day),
+      workoutToday: Boolean(workoutToday),
+      weightToday: Boolean(weightToday),
+      isTrainingDay: profile.training_days.includes(now.weekday),
+      hoursSinceUser: lastUser ? (date.getTime() - new Date(lastUser.ts).getTime()) / 3600000 : null,
+      sleep: await sleepSummary(d, now),
+      block: await blockInfo(d, now),
+      bodyCheck: await bodyCheckStatus(d, now),
+      wellbeingLogged: Boolean(await wellbeingThisWeek(d, now)),
+      wearable: await ouraConnected(d),
+      habits: await habitStatus(d, now.day, mondayOf(now.day, now.weekday)),
+      dueReminders: (await openReminders(d, now.day, 0)).filter((r) => r.due),
+    };
+  });
 
   // Pro Durchlauf höchstens eine Nachricht, damit nichts im Paket kommt.
   for (const checkin of buildCheckins(context)) {

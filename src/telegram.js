@@ -36,7 +36,7 @@ export const MENU = {
   plan: "📋 Plan",
   food: "🍽 Was soll ich essen?",
   training: "🏋️ Training heute",
-  dashboard: "📈 Dashboard",
+  dashboard: "📱 App",
 };
 
 // Adresse des Dashboards. Ist sie bekannt, bekommt das Menü einen Button,
@@ -86,12 +86,18 @@ export async function sendText(env, chatId, text, buttons = null) {
 
 // Schickt eine Antwort des Coachs: erst der Text, dann eventuelle Anhänge
 // (z. B. ein frisch gespeicherter Plan). Die Buttons hängen an der letzten Nachricht.
-export async function sendCoachReply(env, chatId, { reply, buttons = null, attachments = [] }) {
+export async function sendCoachReply(env, chatId, { reply, buttons = null, attachments = [], link = null }) {
   const messages = [reply, ...attachments];
   for (let i = 0; i < messages.length; i++) {
-    const last = i === messages.length - 1;
+    const last = i === messages.length - 1 && !link;
     await sendText(env, chatId, messages[i], last ? buttons : false);
   }
+  // Ein Link-Button (z. B. "Oura verbinden") kommt als eigene Nachricht mit einem Button direkt darunter.
+  if (link) await sendLinkButton(env, chatId, link);
+}
+
+export async function sendLinkButton(env, chatId, { text, label, url }) {
+  await tg(env, "sendMessage", { chat_id: chatId, text, reply_markup: { inline_keyboard: [[{ text: label, url }]] } });
 }
 
 export async function sendTyping(env, chatId) {
