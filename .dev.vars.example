@@ -1,0 +1,5 @@
+# Diese drei Werte fragt Cloudflare beim Einrichten ab.
+# Trage hier nichts Echtes ein: Diese Datei ist nur die Vorlage für das Formular.
+TELEGRAM_BOT_TOKEN=dein-token-von-botfather
+ANTHROPIC_API_KEY=dein-claude-api-key
+SETUP_CODE=dein-eigener-code

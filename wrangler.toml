@@ -1,0 +1,22 @@
+name = "fitness-coach"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+# Im Dashboard angelegte Variablen bleiben bei jedem Code-Update erhalten.
+keep_vars = true
+
+# Alle 15 Minuten prüft der Bot, ob ein Check-in fällig ist.
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Datenbank. Cloudflare legt sie beim ersten Hochladen selbst an.
+# Falls das nicht klappt: Datenbank "fitness-coach" im Dashboard anlegen
+# und hier eine Zeile ergänzen:  database_id = "DIE-ID-AUS-DEM-DASHBOARD"
+[[d1_databases]]
+binding = "DB"
+database_name = "fitness-coach"
+
+# KI-Modell. "claude-sonnet-5-6" = bessere Antworten.
+# "claude-haiku-5-5" = deutlich günstiger, etwas einfacher.
+[vars]
+MODEL = "claude-sonnet-5-6"

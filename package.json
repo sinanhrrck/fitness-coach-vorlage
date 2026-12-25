@@ -1,0 +1,28 @@
+{
+  "name": "fitness-coach-vorlage",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Persönlicher Fitness-Coach als Telegram-Bot (Cloudflare Workers + Claude). Vorlage zum Selbsteinrichten.",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "logs": "wrangler tail",
+    "test": "node --experimental-sqlite --no-warnings test/run.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "TELEGRAM_BOT_TOKEN": {
+        "description": "Der Token deines Telegram-Bots. Du bekommst ihn in Telegram von **BotFather** nach `/newbot`."
+      },
+      "ANTHROPIC_API_KEY": {
+        "description": "Dein Claude-API-Key von platform.claude.com. Beginnt mit `sk-ant-`."
+      },
+      "SETUP_CODE": {
+        "description": "Ein Code, den du dir selbst ausdenkst: mindestens 12 Zeichen, **nur Buchstaben und Zahlen**. Er schützt deinen Bot vor Fremden. Gut merken, du brauchst ihn noch zweimal."
+      }
+    }
+  }
+}
